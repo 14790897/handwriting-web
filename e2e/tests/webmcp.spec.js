@@ -160,6 +160,29 @@ test.describe("WebMCP 工具", () => {
     expect(result.status).toBe("error");
     expect(result.error_code).toBe("empty_text");
   });
+
+  test("AbortSignal 已中止时返回 cancelled，不发起生成也不留下进度提示", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    let requested = false;
+    await page.route("**/api/generate_handwriting", (route) => {
+      requested = true;
+      return route.abort();
+    });
+
+    const result = await page.evaluate(async () => {
+      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      const controller = new AbortController();
+      controller.abort();
+      return tool.execute({ text: "取消测试" }, { signal: controller.signal });
+    });
+
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("cancelled");
+    expect(requested).toBe(false);
+    await expect(page.getByTestId("message-upload")).toHaveCount(0);
+  });
 });
 
 test.describe("WebMCP 旧入口回退", () => {

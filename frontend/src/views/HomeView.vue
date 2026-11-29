@@ -2456,6 +2456,9 @@ export default {
       if ((!this.width || !this.height) && !this.backgroundImage) {
         throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
       }
+      if (signal && signal.aborted) {
+        throw new WebMcpError('cancelled', '生成已取消。Cancelled.');
+      }
       // 页数估算依赖 this.text，必须先落文本再判断上限
       this.setTextFromTool(text);
       if (this.isProductionSite()) {
@@ -2528,9 +2531,9 @@ export default {
         }
       } catch (error) {
         const toolError = this.webMcpErrorFrom(error);
+        this.uploadMessage = '';
         if (toolError.code !== 'cancelled') {
           this.errorMessage = this.$t('message.webMcpFailed');
-          this.uploadMessage = '';
         }
         throw toolError;
       } finally {
