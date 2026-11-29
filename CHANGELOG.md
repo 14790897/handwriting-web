@@ -1,3 +1,10 @@
+# [1.37.0](https://github.com/14790897/handwriting-web/compare/v1.36.0...v1.37.0) (2026-11-29)
+
+
+### Features
+
+* **webmcp:** expose handwriting generation to AI agents ([#114](https://github.com/14790897/handwriting-web/issues/114)) ([3b3cb07](https://github.com/14790897/handwriting-web/commit/3b3cb071505e12183a763543322bbf3e30898e40))
+
 # [1.36.0](https://github.com/14790897/handwriting-web/compare/v1.35.0...v1.36.0) (2026-11-04)
 
 
