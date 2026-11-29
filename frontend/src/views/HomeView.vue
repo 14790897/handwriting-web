@@ -685,6 +685,13 @@ function throwIfAborted(signal) {
   }
 }
 
+// 清空的边距输入按 0 处理；校验、工具读数和表单提交必须用同一个口径，
+// 否则会出现"校验说是 0、提交却是空串"导致后端 int('') 失败。
+function normalizeMargin(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  return value;
+}
+
 // 等待共享任务（如字体请求）完成，但允许当前执行单独取消。
 // 取消只结束这一位等待者，不会中止共享请求本身，其他调用方仍可复用。
 async function waitForSharedTask(promise, signal) {
@@ -1691,10 +1698,10 @@ export default {
       if (this.height) {
         formData.append("height", this.height);
       }
-      formData.append("top_margin", this.marginTop);
-      formData.append("bottom_margin", this.marginBottom);
-      formData.append("left_margin", this.marginLeft);
-      formData.append("right_margin", this.marginRight);
+      formData.append("top_margin", normalizeMargin(this.marginTop));
+      formData.append("bottom_margin", normalizeMargin(this.marginBottom));
+      formData.append("left_margin", normalizeMargin(this.marginLeft));
+      formData.append("right_margin", normalizeMargin(this.marginRight));
       formData.append("line_spacing_sigma", this.lineSpacingSigma);
       formData.append("font_size_sigma", this.fontSizeSigma);
       formData.append("word_spacing_sigma", this.wordSpacingSigma);
@@ -2190,10 +2197,10 @@ export default {
         height,
         fontSize: this.fontSize,
         lineSpacing: this.lineSpacing,
-        marginTop: this.marginTop,
-        marginBottom: this.marginBottom,
-        marginLeft: this.marginLeft,
-        marginRight: this.marginRight,
+        marginTop: Number(normalizeMargin(this.marginTop)),
+        marginBottom: Number(normalizeMargin(this.marginBottom)),
+        marginLeft: Number(normalizeMargin(this.marginLeft)),
+        marginRight: Number(normalizeMargin(this.marginRight)),
       };
     },
 
@@ -2354,10 +2361,10 @@ export default {
         line_spacing: Number(this.lineSpacing),
         width: this.width === null || this.width === '' ? null : Number(this.width),
         height: this.height === null || this.height === '' ? null : Number(this.height),
-        margin_top: Number(this.marginTop),
-        margin_bottom: Number(this.marginBottom),
-        margin_left: Number(this.marginLeft),
-        margin_right: Number(this.marginRight),
+        margin_top: Number(normalizeMargin(this.marginTop)),
+        margin_bottom: Number(normalizeMargin(this.marginBottom)),
+        margin_left: Number(normalizeMargin(this.marginLeft)),
+        margin_right: Number(normalizeMargin(this.marginRight)),
         underlined: Boolean(this.isUnderlined),
         english_spacing: Boolean(this.enableEnglishSpacing),
         transparent_background: Boolean(this.transparentBackground),
@@ -2490,10 +2497,10 @@ export default {
       const height = next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
       const fontSize = next.font_size ?? Number(this.fontSize);
       const lineSpacing = next.line_spacing ?? Number(this.lineSpacing);
-      const marginTop = next.margin_top ?? Number(this.marginTop);
-      const marginBottom = next.margin_bottom ?? Number(this.marginBottom);
-      const marginLeft = next.margin_left ?? Number(this.marginLeft);
-      const marginRight = next.margin_right ?? Number(this.marginRight);
+      const marginTop = next.margin_top ?? Number(normalizeMargin(this.marginTop));
+      const marginBottom = next.margin_bottom ?? Number(normalizeMargin(this.marginBottom));
+      const marginLeft = next.margin_left ?? Number(normalizeMargin(this.marginLeft));
+      const marginRight = next.margin_right ?? Number(normalizeMargin(this.marginRight));
 
       if (width !== null && (!Number.isFinite(width) || width < 100 || width > 20000)) {
         throw new WebMcpError('invalid_argument', 'width 必须在 100 到 20000 之间。width must be between 100 and 20000.');

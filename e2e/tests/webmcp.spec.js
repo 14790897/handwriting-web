@@ -182,6 +182,27 @@ test.describe("WebMCP 工具", () => {
     expect(result.image_data_url).toMatch(/^data:image\/jpeg;base64,/);
   });
 
+  test("清空边距按 0 提交，不会让后端解析失败", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("margin-top-input").fill("");
+    await page.getByTestId("margin-bottom-input").fill("");
+    await page.getByTestId("margin-left-input").fill("");
+    await page.getByTestId("margin-right-input").fill("");
+
+    const result = await callTool(page, "handwriting_generate", {
+      text: "边距",
+      width: 400,
+      height: 300,
+      font_size: 40,
+      line_spacing: 60,
+    });
+
+    expect(result.status).toBe("success");
+    expect(result.settings.margin_top).toBe(0);
+    expect(result.settings.margin_left).toBe(0);
+  });
+
   test("text 为空时返回结构化错误，不发起生成", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
