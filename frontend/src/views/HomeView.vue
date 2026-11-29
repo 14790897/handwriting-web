@@ -103,7 +103,7 @@
           <label for="heightInput">{{ $t('message.height') }}:</label>
           <input id="heightInput" type="number" v-model="height" data-testid="height-input" :disabled="isBackgroundImageSpecified"
             :title="isBackgroundImageSpecified ? $t('message.backgroundImageSpecified') : ''" />
-          <button type="button" class="close" aria-label="Close" @click="clearDimensions">
+          <button type="button" class="close" aria-label="Close" data-testid="clear-dimensions-btn" @click="clearDimensions">
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
@@ -395,7 +395,7 @@
             <input type="number" v-model="height" data-testid="height-input" :disabled="isBackgroundImageSpecified"
               :title="isBackgroundImageSpecified ? $t('message.backgroundImageSpecified') : ''" />
           </label>
-          <button type="button" class="close" aria-label="Close" @click="clearDimensions">
+          <button type="button" class="close" aria-label="Close" data-testid="clear-dimensions-btn" @click="clearDimensions">
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
@@ -2536,8 +2536,13 @@ export default {
         throwIfAborted(signal);
 
         await this.waitForGenerateCooldown(signal);
-        // 冷却期间用户可能改了文本；重新落一次并复核页数，保证生成的就是工具请求的内容
+        // 冷却期间用户可能改了文本、尺寸或字体：重新应用工具参数并复核，
+        // 避免提交时页面尺寸已被清空，或字号/行距等跨字段约束被破坏
+        this.applyToolSettingsToState(input);
         this.setTextFromTool(text);
+        if ((!this.width || !this.height) && !this.backgroundImage) {
+          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
+        }
         this.ensureWithinPageLimit(text);
         throwIfAborted(signal);
 

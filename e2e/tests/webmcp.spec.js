@@ -261,6 +261,45 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("background_image_active");
   });
 
+  test("冷却期间清空页面尺寸会在提交前被拦截", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    // 第一次调用只负责建立冷却；取消后 lastGenerateTime 仍然生效
+    await page.evaluate(() => {
+      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      window.__firstAbort = new AbortController();
+      window.__firstPromise = tool.execute(
+        {
+          text: "第一次",
+          width: 400,
+          height: 300,
+          font_size: 40,
+          line_spacing: 60,
+          margin_top: 20,
+          margin_bottom: 20,
+          margin_left: 20,
+          margin_right: 20,
+        },
+        { signal: window.__firstAbort.signal }
+      );
+    });
+    await expect(page.getByTestId("message-upload")).toBeVisible();
+    await page.evaluate(() => window.__firstAbort.abort());
+    await page.evaluate(() => window.__firstPromise);
+
+    // 第二次调用会等冷却；等待期间清空宽高，提交前必须重新校验
+    await page.evaluate(() => {
+      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      window.__secondPromise = tool.execute({ text: "第二次" });
+    });
+    await page.getByTestId("clear-dimensions-btn").click();
+    const result = await page.evaluate(() => window.__secondPromise);
+
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("missing_page_size");
+  });
+
   test("切换内置字体后仍能重新选中上传的字体并生成", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
