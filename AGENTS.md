@@ -26,6 +26,7 @@ handwriting-web/
 ├── frontend/                 # Vue 3 SPA (Vue CLI)
 │   ├── src/
 │   │   ├── main.js           # 入口: Vue + Bootstrap + Sentry + GA + Clarity
+│   │   ├── webmcp.js         # WebMCP: 把站点能力注册成浏览器内 AI 代理工具
 │   │   ├── App.vue           # 根组件: 启动动画 + PWA + SEO meta
 │   │   ├── i18n.js           # 中/英文翻译
 │   │   ├── router/index.js   # 6 个路由
@@ -234,6 +235,28 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
 - **别把依赖钉成没有 macOS wheel 的版本**：后端依赖要能在 arm64 macOS 上直接装 wheel
   （`Pillow` / `PyMuPDF` 这类钉了版本的尤其要看）。钉死了没有对应 wheel 的版本，
   pip 会去本地编译，macOS 构建就会莫名其妙地慢或挂。
+
+## WebMCP（浏览器内 AI 代理接口）
+
+首页会把站点能力注册成 WebMCP 工具，浏览器里的 AI 代理（例如 Chrome 的 agentic browsing）
+可以直接发现并调用，不需要后端再起一个 MCP 服务。实现集中在 `frontend/src/webmcp.js`，
+`HomeView.vue` 在 `mounted()` 注入宿主方法、`beforeUnmount()` 里注销。
+
+- 入口：优先 `document.modelContext`，回退 `navigator.modelContext`。规范在 2026-05 前后把
+  入口从 navigator 迁到了 document，并移除了 `provideContext` / `unregisterTool`，别只写一个。
+- 工具：`handwriting_list_fonts` / `handwriting_get_settings` /
+  `handwriting_set_settings` / `handwriting_generate`。`generate` 复用页面现有的提交 →
+  WebSocket/轮询 → 取结果链路，只返回第一页的 Data URL（默认缩到 800px 宽）；完整多页和 PDF
+  仍由用户点页面按钮。参数名与页面状态用 snake_case 对应，校验集中在
+  `applyToolSettingsToState()`。
+- **失败必须作为正常返回值** `{ status: "error", error_code, message }` 返回。规范只把
+  `OperationError` 这个名字传回给代理以隐藏实现细节，直接抛异常的话代理读不到失败原因。
+- 不支持 WebMCP 的浏览器里注册函数返回 `null`，页面行为完全不变。Chrome 目前仍是 origin
+  trial，原生支持需要开 flag；要在生产站启用，构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`
+  （`public/index.html` 会把 token 注入成 `origin-trial` meta；没设置就不输出）。
+  `e2e/tests/webmcp.spec.js` 在页面加载前注入一个假的
+  `document.modelContext`，所以 Playwright 自带的 Chromium 也能覆盖注册、参数校验和真实生成。
+  改工具 schema 时同步改这个测试。
 
 ## 编码约定
 

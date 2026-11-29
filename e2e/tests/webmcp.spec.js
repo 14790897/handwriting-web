@@ -1,0 +1,183 @@
+const { test, expect, openHome } = require("./fixtures");
+
+// Playwright 的 trace 文件是懒创建的：短用例没产生 trace 事件时，context.close 会去合并
+// 一个不存在的文件并抛 ENOENT（microsoft/playwright#31437 的同类问题，1.63 仍能复现）。
+// 这组用例只调页面内工具，容易踩到；关掉 trace，失败时仍有截图和 error-context。
+test.use({ trace: "off" });
+
+// Playwright 自带的 Chromium 还没有 WebMCP，这里在页面加载前注入一个最小实现，
+// 只保留 registerTool。这样能验证真实前端在“浏览器支持 WebMCP”时的注册与调用路径。
+async function mockWebMcp(page) {
+  await page.addInitScript(() => {
+    window.__webmcpTools = [];
+    Object.defineProperty(document, "modelContext", {
+      configurable: true,
+      value: {
+        registerTool: async (tool) => {
+          window.__webmcpTools.push(tool);
+        },
+      },
+    });
+  });
+}
+
+async function waitForTools(page) {
+  await page.waitForFunction(
+    () => Array.isArray(window.__webmcpTools) && window.__webmcpTools.length === 4
+  );
+}
+
+function callTool(page, name, input) {
+  return page.evaluate(
+    async ({ toolName, args }) => {
+      const tool = window.__webmcpTools.find((item) => item.name === toolName);
+      if (!tool) throw new Error(`tool not found: ${toolName}`);
+      return tool.execute(args, { signal: new AbortController().signal });
+    },
+    { toolName: name, args: input }
+  );
+}
+
+test.describe("WebMCP 工具", () => {
+  test.beforeEach(async ({ page }) => {
+    await mockWebMcp(page);
+  });
+
+  test("注册四个工具，并能读取字体与设置", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const names = await page.evaluate(() => window.__webmcpTools.map((tool) => tool.name));
+    expect(names.sort()).toEqual([
+      "handwriting_generate",
+      "handwriting_get_settings",
+      "handwriting_list_fonts",
+      "handwriting_set_settings",
+    ]);
+
+    const fonts = await callTool(page, "handwriting_list_fonts", {});
+    expect(fonts.status).toBe("success");
+    expect(fonts.count).toBeGreaterThan(0);
+    expect(fonts.fonts).toContain(fonts.selected);
+
+    const before = await callTool(page, "handwriting_get_settings", {});
+    expect(before.status).toBe("success");
+    expect(before.settings.font).toBe(fonts.selected);
+    expect(before.page_limit).toBeNull();
+  });
+
+  test("set_settings 同步到页面控件，非法字体返回结构化错误", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const updated = await callTool(page, "handwriting_set_settings", {
+      font_size: 66,
+      line_spacing: 88,
+      margin_top: 33,
+      underlined: false,
+    });
+    expect(updated.status).toBe("success");
+    expect(updated.settings.font_size).toBe(66);
+    expect(updated.settings.line_spacing).toBe(88);
+    expect(updated.settings.margin_top).toBe(33);
+    expect(updated.settings.underlined).toBe(false);
+
+    await expect(page.getByTestId("font-size-input")).toHaveValue("66");
+    await expect(page.getByTestId("line-spacing-input")).toHaveValue("88");
+    await expect(page.getByTestId("margin-top-input")).toHaveValue("33");
+
+    const invalid = await callTool(page, "handwriting_set_settings", {
+      font: "不存在的字体.ttf",
+    });
+    expect(invalid.status).toBe("error");
+    expect(invalid.error_code).toBe("unknown_font");
+  });
+
+  test("generate 用工具参数生成真实图片并更新页面预览", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const result = await callTool(page, "handwriting_generate", {
+      text: "你好世界",
+      width: 400,
+      height: 300,
+      font_size: 40,
+      line_spacing: 60,
+      margin_top: 20,
+      margin_bottom: 20,
+      margin_left: 20,
+      margin_right: 20,
+      image_max_width: 400,
+    });
+
+    expect(result.status).toBe("success");
+    expect(result.task_id).toBeTruthy();
+    expect(result.preview_only).toBe(true);
+    expect(result.image_data_url).toMatch(/^data:image\/(png|jpeg);base64,/);
+    expect(result.image_width).toBe(400);
+    expect(result.source_width).toBe(400);
+
+    await expect(page.getByTestId("text-input")).toHaveValue("你好世界");
+    await expect(page.getByTestId("message-info")).toBeVisible();
+    const image = page.getByTestId("preview-image");
+    await expect(image).toHaveAttribute("src", /^(blob:|data:image\/png)/);
+    await expect
+      .poll(() => image.evaluate((el) => el.naturalWidth), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+  });
+
+  test("超过 image_max_width 时等比缩小并改用 JPEG", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const result = await callTool(page, "handwriting_generate", {
+      text: "缩放测试",
+      width: 400,
+      height: 300,
+      font_size: 40,
+      line_spacing: 60,
+      margin_top: 20,
+      margin_bottom: 20,
+      margin_left: 20,
+      margin_right: 20,
+      image_max_width: 200,
+    });
+
+    expect(result.status).toBe("success");
+    expect(result.image_resized).toBe(true);
+    expect(result.source_width).toBe(400);
+    expect(result.image_width).toBe(200);
+    expect(result.image_height).toBe(150);
+    expect(result.image_mime_type).toBe("image/jpeg");
+    expect(result.image_data_url).toMatch(/^data:image\/jpeg;base64,/);
+  });
+
+  test("text 为空时返回结构化错误，不发起生成", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const result = await callTool(page, "handwriting_generate", { text: "   " });
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("empty_text");
+  });
+});
+
+test.describe("WebMCP 旧入口回退", () => {
+  test("只有 navigator.modelContext 时也能注册工具", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.__webmcpTools = [];
+      Object.defineProperty(navigator, "modelContext", {
+        configurable: true,
+        value: {
+          registerTool: async (tool) => {
+            window.__webmcpTools.push(tool);
+          },
+        },
+      });
+    });
+
+    await openHome(page);
+    await waitForTools(page);
+    expect(await page.evaluate(() => window.__webmcpTools.length)).toBe(4);
+  });
+});
