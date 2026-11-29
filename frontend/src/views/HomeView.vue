@@ -685,6 +685,31 @@ function throwIfAborted(signal) {
   }
 }
 
+// 等待共享任务（如字体请求）完成，但允许当前执行单独取消。
+// 取消只结束这一位等待者，不会中止共享请求本身，其他调用方仍可复用。
+async function waitForSharedTask(promise, signal) {
+  if (!promise) return;
+  if (!signal) {
+    try {
+      await promise;
+    } catch (error) {
+      // 共享请求的失败由调用方根据结果处理
+    }
+    return;
+  }
+  throwIfAborted(signal);
+  let onAbort = null;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(new WebMcpError('cancelled', '生成已取消。Cancelled.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([promise.catch(() => {}), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export default {
   // props: {
   //   login_delete_message: {
@@ -705,6 +730,8 @@ export default {
       // 页面底部展示的版本号，来自 /api/version；取不到就不显示
       appVersion: "",
       fontFile: null,
+      // 本次会话上传过的字体：切换内置字体后仍保留 File，工具再次选中时可恢复
+      uploadedFontFiles: {},
       backgroundImage: null,
       fontSize: 124,
       lineSpacing: 200,
@@ -2067,6 +2094,7 @@ export default {
       // 当用户选择了一个新的字体文件时，更新 selectedFontFileName
       this.selectedFontFileName = event.target.files[0].name;
       this.fontFile = event.target.files[0];
+      this.uploadedFontFiles[this.selectedFontFileName] = this.fontFile;
       // 创建一个新的 option 对象
       const newOption = {
         value: String(this.options.length + 1), // 使用 options 数组的长度 + 1 作为新选项的 value
@@ -2260,14 +2288,10 @@ export default {
     hasFonts() {
       return Array.isArray(this.options) && this.options.length > 0;
     },
-    async ensureFontsReady() {
+    async ensureFontsReady(signal) {
       if (this.hasFonts()) return;
       if (this.fontsPromise) {
-        try {
-          await this.fontsPromise;
-        } catch (error) {
-          // loadFonts 已经把错误展示给用户，这里继续尝试一次重试
-        }
+        await waitForSharedTask(this.fontsPromise, signal);
       }
       if (this.hasFonts()) return;
       // 初始请求失败/结束但没有字体：允许工具再请求一次，并发调用共用同一次重试
@@ -2277,11 +2301,7 @@ export default {
         });
         this.fontsRetryPromise.catch(() => {});
       }
-      try {
-        await this.fontsRetryPromise;
-      } catch (error) {
-        // 失败原因下面统一返回
-      }
+      await waitForSharedTask(this.fontsRetryPromise, signal);
       if (!this.hasFonts()) {
         throw new WebMcpError('fonts_unavailable', '字体列表加载失败，请稍后重试或刷新页面。Fonts failed to load; retry later or reload the page.');
       }
@@ -2415,14 +2435,16 @@ export default {
       }
 
       if (next.font !== undefined) {
-        const uploadedFontInUse = this.fontFile && this.selectedFontFileName === next.font;
-        if (uploadedFontInUse) {
-          // 用户上传的字体只存在于 File 对象里；applyPresetFont 会清掉 fontFile，
-          // 后端随后找不到字体文件，这里只切换下拉选项、保留文件
+        const uploadedFile = this.uploadedFontFiles[next.font];
+        if (uploadedFile) {
+          // 上传过的字体只存在于 File 对象里；即使当前选了内置字体，也要把 File 恢复回来，
+          // 否则请求只带 font_option、不带 font_file，后端拿不到字体
           const option = this.options.find(item => item.text === next.font);
           if (!option) {
             throw new WebMcpError('unknown_font', `无法应用字体：${next.font}。Unable to apply font.`);
           }
+          this.fontFile = uploadedFile;
+          this.selectedFontFileName = next.font;
           this.selectedOption = option.value;
         } else if (!this.applyPresetFont(next.font)) {
           throw new WebMcpError('unknown_font', `无法应用字体：${next.font}。Unable to apply font.`);
@@ -2494,7 +2516,7 @@ export default {
       this.webMcpBusy = true;
       let generationStarted = false;
       try {
-        await this.ensureFontsReady();
+        await this.ensureFontsReady(signal);
         throwIfAborted(signal);
         this.applyToolSettingsToState(input);
 

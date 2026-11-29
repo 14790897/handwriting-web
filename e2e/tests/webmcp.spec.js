@@ -1,7 +1,9 @@
+const fs = require("fs");
 const path = require("path");
 const { test, expect, openHome } = require("./fixtures");
 
 const SAMPLE_PAGE = path.join(__dirname, "..", "fixtures", "sample-page.png");
+const SAMPLE_FONT = path.join(__dirname, "..", "..", "backend", "font_assets", "云烟体.ttf");
 
 // Playwright 的 trace 文件是懒创建的：短用例没产生 trace 事件时，context.close 会去合并
 // 一个不存在的文件并抛 ENOENT（microsoft/playwright#31437 的同类问题，1.63 仍能复现）。
@@ -257,6 +259,46 @@ test.describe("WebMCP 工具", () => {
     });
     expect(result.status).toBe("error");
     expect(result.error_code).toBe("background_image_active");
+  });
+
+  test("切换内置字体后仍能重新选中上传的字体并生成", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    await page.getByTestId("font-file-input").setInputFiles({
+      name: "uploaded-test.ttf",
+      mimeType: "font/ttf",
+      buffer: fs.readFileSync(SAMPLE_FONT),
+    });
+    await expect(
+      page.getByTestId("font-select").locator("option", { hasText: "uploaded-test.ttf" })
+    ).toHaveCount(1);
+
+    // 先切内置字体：applyPresetFont 会清掉当前 fontFile
+    const switched = await callTool(page, "handwriting_set_settings", {
+      font: "华阳手写体.ttf",
+    });
+    expect(switched.status).toBe("success");
+
+    // 再切回上传字体：实现必须从 uploadedFontFiles 恢复 File，否则请求只有 font_option
+    const restored = await callTool(page, "handwriting_set_settings", {
+      font: "uploaded-test.ttf",
+    });
+    expect(restored.status).toBe("success");
+
+    const result = await callTool(page, "handwriting_generate", {
+      text: "字体",
+      width: 400,
+      height: 300,
+      font_size: 40,
+      line_spacing: 60,
+      margin_top: 20,
+      margin_bottom: 20,
+      margin_left: 20,
+      margin_right: 20,
+    });
+    expect(result.status).toBe("success");
+    expect(result.font).toBe("uploaded-test.ttf");
   });
 });
 
