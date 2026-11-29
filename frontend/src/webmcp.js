@@ -4,6 +4,10 @@
 // 并移除了 provideContext / unregisterTool；这里优先用新入口，同时兼容旧入口和旧 polyfill。
 // 注册失败不能影响页面本身，所以所有异常都在这里吞掉并只打日志。
 //
+// 版本差异：Chrome 149 起进入 origin trial（本地测试可开 chrome://flags/#enable-webmcp-testing）；
+// Chrome 153 起 execute 才会收到 { signal }，更早版本调用方的取消无法中断工具内部流程。
+// 旧版 navigator.modelContext 用 unregisterTool(name) 注销，注册时传的 signal 可能被忽略。
+//
 // 参考：https://developer.chrome.com/docs/ai/webmcp/imperative-api
 //      https://webmachinelearning.github.io/webmcp/
 
@@ -291,6 +295,34 @@ function buildToolDefinitions(host) {
 }
 
 /**
+ * 同步创建注册任务，让调用方在注册完成前就能拿到 dispose。
+ * HomeView 在 mounted() 里创建、beforeUnmount() 里 dispose，避免异步注册
+ * 在视图销毁后才完成、把工具绑到旧视图上。
+ */
+export function createHandwritingWebMcpRegistration(host, controller = new AbortController()) {
+  let cleanup = null;
+  const ready = registerHandwritingWebMcpTools(host, controller).then((fn) => {
+    cleanup = fn;
+    // dispose 先于注册完成：立即清理，兼容忽略 signal 的旧宿主
+    if (controller.signal.aborted && typeof cleanup === "function") {
+      cleanup();
+      cleanup = null;
+    }
+    return fn;
+  });
+  return {
+    ready,
+    dispose() {
+      controller.abort();
+      if (typeof cleanup === "function") {
+        cleanup();
+        cleanup = null;
+      }
+    },
+  };
+}
+
+/**
  * 注册 WebMCP 工具。不支持时返回 null；成功时返回清理函数。
  *
  * host 需要提供：
@@ -299,40 +331,60 @@ function buildToolDefinitions(host) {
  *   applySettings(input) -> { settings }
  *   generate(input, signal) -> { taskId, blob, font, settings }
  */
-export async function registerHandwritingWebMcpTools(host) {
+export async function registerHandwritingWebMcpTools(host, controller = new AbortController()) {
   const modelContext = getModelContext();
   if (!modelContext) return null;
-
+  const signal = controller.signal;
   const tools = buildToolDefinitions(host);
 
   if (typeof modelContext.registerTool === "function") {
-    const controller = new AbortController();
-    let registered = 0;
+    const registeredNames = [];
     for (const tool of tools) {
+      if (signal.aborted) break;
       try {
-        await modelContext.registerTool(tool, { signal: controller.signal });
-        registered += 1;
+        await modelContext.registerTool(tool, { signal });
+        registeredNames.push(tool.name);
       } catch (error) {
+        if (signal.aborted) break;
         console.warn(`[WebMCP] 注册工具 ${tool.name} 失败:`, error);
       }
     }
-    if (registered === 0) return null;
-    console.info(`[WebMCP] 已注册 ${registered} 个手写工具`);
-    return () => controller.abort();
+    if (registeredNames.length === 0) return null;
+    console.info(`[WebMCP] 已注册 ${registeredNames.length} 个手写工具`);
+    return () => {
+      // 旧版 navigator.modelContext 用 unregisterTool(name)，且可能忽略注册时传的 signal
+      if (typeof modelContext.unregisterTool === "function") {
+        for (const name of registeredNames) {
+          try {
+            modelContext.unregisterTool(name);
+          } catch (error) {
+            console.warn(`[WebMCP] 注销工具 ${name} 失败:`, error);
+          }
+        }
+      }
+      controller.abort();
+    };
   }
 
   // 旧版 polyfill 只实现了批量 provideContext
-  if (typeof modelContext.provideContext === "function") {
+  if (typeof modelContext.provideContext === "function" && !signal.aborted) {
     try {
       await modelContext.provideContext({ tools });
+      if (signal.aborted) {
+        if (typeof modelContext.clearContext === "function") modelContext.clearContext();
+        return null;
+      }
       console.info(`[WebMCP] 已通过 provideContext 注册 ${tools.length} 个手写工具`);
       return () => {
         if (typeof modelContext.clearContext === "function") {
           modelContext.clearContext();
         }
+        controller.abort();
       };
     } catch (error) {
-      console.warn("[WebMCP] provideContext 注册失败:", error);
+      if (!signal.aborted) {
+        console.warn("[WebMCP] provideContext 注册失败:", error);
+      }
     }
   }
 

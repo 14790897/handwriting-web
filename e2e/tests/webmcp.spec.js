@@ -1,4 +1,7 @@
+const path = require("path");
 const { test, expect, openHome } = require("./fixtures");
+
+const SAMPLE_PAGE = path.join(__dirname, "..", "fixtures", "sample-page.png");
 
 // Playwright 的 trace 文件是懒创建的：短用例没产生 trace 事件时，context.close 会去合并
 // 一个不存在的文件并抛 ENOENT（microsoft/playwright#31437 的同类问题，1.63 仍能复现）。
@@ -156,9 +159,16 @@ test.describe("WebMCP 工具", () => {
     await openHome(page);
     await waitForTools(page);
 
+    let requested = false;
+    await page.route("**/api/generate_handwriting", (route) => {
+      requested = true;
+      return route.abort();
+    });
+
     const result = await callTool(page, "handwriting_generate", { text: "   " });
     expect(result.status).toBe("error");
     expect(result.error_code).toBe("empty_text");
+    expect(requested).toBe(false);
   });
 
   test("AbortSignal 已中止时返回 cancelled，不发起生成也不留下进度提示", async ({ page }) => {
@@ -182,6 +192,71 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("cancelled");
     expect(requested).toBe(false);
     await expect(page.getByTestId("message-upload")).toHaveCount(0);
+  });
+
+  test("生成过程中取消会返回 cancelled，并关闭进度提示与 toast", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    let releaseRequest = null;
+    await page.route("**/api/generate_handwriting", async (route) => {
+      // 挂住提交请求，给测试留出「生成中」窗口；取消后 axios 会先断开
+      await new Promise((resolve) => {
+        releaseRequest = resolve;
+      });
+      await route.abort().catch(() => {});
+    });
+
+    await page.evaluate(() => {
+      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      window.__abort = new AbortController();
+      window.__generatePromise = tool.execute(
+        {
+          text: "取消测试",
+          width: 400,
+          height: 300,
+          font_size: 40,
+          line_spacing: 60,
+          margin_top: 20,
+          margin_bottom: 20,
+          margin_left: 20,
+          margin_right: 20,
+        },
+        { signal: window.__abort.signal }
+      );
+    });
+
+    try {
+      await expect(page.getByTestId("message-upload")).toBeVisible();
+      await expect(page.getByTestId("app-toast")).toBeVisible();
+
+      await page.evaluate(() => window.__abort.abort());
+      const result = await page.evaluate(() => window.__generatePromise);
+
+      expect(result.status).toBe("error");
+      expect(result.error_code).toBe("cancelled");
+      await expect(page.getByTestId("message-upload")).toHaveCount(0);
+      await expect(page.getByTestId("app-toast")).toHaveCount(0);
+    } finally {
+      if (releaseRequest) releaseRequest();
+    }
+  });
+
+  test("已选背景图时拒绝设置显式宽高", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    await page.getByTestId("background-image-input").setInputFiles(SAMPLE_PAGE);
+    const cancel = page.getByRole("button", { name: "取消" });
+    await expect(cancel).toBeVisible();
+    await cancel.click();
+
+    const result = await callTool(page, "handwriting_set_settings", {
+      width: 400,
+      height: 300,
+    });
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("background_image_active");
   });
 });
 

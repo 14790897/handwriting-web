@@ -244,6 +244,11 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
 
 - 入口：优先 `document.modelContext`，回退 `navigator.modelContext`。规范在 2026-05 前后把
   入口从 navigator 迁到了 document，并移除了 `provideContext` / `unregisterTool`，别只写一个。
+  旧版 `navigator.modelContext` 用 `unregisterTool(name)` 注销，且可能忽略注册时传的 signal；
+  `webmcp.js` 的清理函数两种路径都走。
+- 注册生命周期：`createHandwritingWebMcpRegistration()` 同步返回 `{ ready, dispose }`，
+  `mounted()` 创建、`beforeUnmount()` 调用 `dispose()`。这样即使用户在 `registerTool()` 还没
+  完成时离开首页，也能停掉后续注册并注销已注册的工具。
 - 工具：`handwriting_list_fonts` / `handwriting_get_settings` /
   `handwriting_set_settings` / `handwriting_generate`。`generate` 复用页面现有的提交 →
   WebSocket/轮询 → 取结果链路，只返回第一页的 Data URL（默认缩到 800px 宽）；完整多页和 PDF
@@ -251,12 +256,15 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
   `applyToolSettingsToState()`。
 - **失败必须作为正常返回值** `{ status: "error", error_code, message }` 返回。规范只把
   `OperationError` 这个名字传回给代理以隐藏实现细节，直接抛异常的话代理读不到失败原因。
-- 不支持 WebMCP 的浏览器里注册函数返回 `null`，页面行为完全不变。Chrome 目前仍是 origin
-  trial，原生支持需要开 flag；要在生产站启用，构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`
-  （`public/index.html` 会把 token 注入成 `origin-trial` meta；没设置就不输出）。
-  `e2e/tests/webmcp.spec.js` 在页面加载前注入一个假的
-  `document.modelContext`，所以 Playwright 自带的 Chromium 也能覆盖注册、参数校验和真实生成。
-  改工具 schema 时同步改这个测试。
+  错误信息用固定文案，不要把后端任务里的 `error_message` 原样转给代理（可能含内部路径/端口）。
+- 不支持 WebMCP 的浏览器里注册函数返回 `null`，页面行为完全不变。Chrome 149 起进入
+  origin trial：本地调试要在 `chrome://flags/#enable-webmcp-testing` 打开 flag；生产站给
+  域名申请 token 后，用户无需开 flag。构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`
+  （`public/index.html` 会把它注入成 `origin-trial` meta；没设置就不输出）。
+- 版本差异：Chrome 153 起 `execute` 才会收到 `{ signal }`，更早版本调用方的取消无法中断
+  工具内部的冷却 / HTTP / 任务等待；`signal` 在代码里始终保持可选。
+  `e2e/tests/webmcp.spec.js` 在页面加载前注入一个假的 `document.modelContext`，所以
+  Playwright 自带的 Chromium 也能覆盖注册、参数校验和真实生成。改工具 schema 时同步改这个测试。
 
 ## 编码约定
 

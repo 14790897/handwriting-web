@@ -25,6 +25,24 @@ test.describe("生产站页数上限", () => {
     expect(exceedsPageLimit(MAX_PAGES + 1)).toBe(true);
   });
 
+  test("零边距是合法值，不能被缺省值 50 覆盖", async () => {
+    const { estimatePageCount, pageCapacity } = await loadPageLimit();
+    const page = {
+      width: 100,
+      height: 300,
+      fontSize: 40,
+      lineSpacing: 60,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+    };
+
+    // 边距为 0 时可用宽度是完整的 100px；旧实现按 50 处理会得到 0 字/行 -> Infinity
+    expect(pageCapacity(page).charsPerLine).toBe(3);
+    expect(estimatePageCount("字", page)).toBe(1);
+  });
+
   test("弹窗文案提到的页数和实际截断用的是同一个上限", async () => {
     const { MAX_PAGES, buildPageLimitDialog } = await loadPageLimit();
     const dialog = buildPageLimitDialog(30);
