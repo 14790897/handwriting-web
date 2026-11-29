@@ -1970,6 +1970,7 @@ export default {
       this.fontFile = null;
       this.backgroundImage = null;
       this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
       this.fontSize = 124;
       this.lineSpacing = 200;
       this.fill = "(0, 0, 0, 255)";
@@ -2046,8 +2047,9 @@ export default {
       this.selectedImageFileName = file.name;
       this.backgroundImage = file;
       this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
       if (typeof createImageBitmap === "function") {
-        createImageBitmap(file).then((bitmap) => {
+        this.backgroundImageSizePromise = createImageBitmap(file).then((bitmap) => {
           // 解码是异步的；期间又换了/清了图片就丢弃这次结果
           if (this.backgroundImage !== file) {
             if (typeof bitmap.close === "function") bitmap.close();
@@ -2056,7 +2058,10 @@ export default {
           this.backgroundImageSize = { width: bitmap.width, height: bitmap.height };
           if (typeof bitmap.close === "function") bitmap.close();
         }).catch(() => {
-          this.backgroundImageSize = null;
+          // 旧图片的解码失败不能清掉新图片的尺寸
+          if (this.backgroundImage === file) {
+            this.backgroundImageSize = null;
+          }
         });
       }
       // 由于文件无法在浏览器存储，所以下面的代码无效 7.15
@@ -2156,6 +2161,7 @@ export default {
       this.selectedImageFileName = null;
       this.backgroundImage = null;
       this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
       // 清空文件输入框
       this.$refs.imageFileInput.value = null;
     },
@@ -2324,6 +2330,16 @@ export default {
       await waitForSharedTask(this.fontsRetryPromise, signal);
       if (!this.hasFonts()) {
         throw new WebMcpError('fonts_unavailable', '字体列表加载失败，请稍后重试或刷新页面。Fonts failed to load; retry later or reload the page.');
+      }
+    },
+    async ensureBackgroundSizeReady(signal) {
+      // 背景图模式下页面大小由图片决定；没有同时指定宽高时，页数检查前必须等当前图片解码完成
+      if (!this.backgroundImage || (this.width && this.height)) return;
+      if (this.backgroundImageSizePromise) {
+        await waitForSharedTask(this.backgroundImageSizePromise, signal);
+      }
+      if (!this.backgroundImageSize) {
+        throw new WebMcpError('background_image_unreadable', '无法读取背景图尺寸，请重新选择图片或提供 width/height。Unable to read the background image size; reselect it or provide width/height.');
       }
     },
     getSelectedFontName() {
@@ -2562,6 +2578,8 @@ export default {
         await this.ensureFontsReady(signal);
         throwIfAborted(signal);
         this.applyToolSettingsToState(input);
+        await this.ensureBackgroundSizeReady(signal);
+        throwIfAborted(signal);
 
         const text = typeof input.text === 'string' ? input.text : '';
         if (!text.trim()) {
@@ -2583,6 +2601,7 @@ export default {
         // 避免提交时页面尺寸已被清空，或字号/行距等跨字段约束被破坏
         this.applyToolSettingsToState(input);
         this.validateEffectivePageSettings();
+        await this.ensureBackgroundSizeReady(signal);
         this.setTextFromTool(text);
         if ((!this.width || !this.height) && !this.backgroundImage) {
           throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');

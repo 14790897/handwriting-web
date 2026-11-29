@@ -301,6 +301,47 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("background_image_active");
   });
 
+  test("背景图解码未完成时，生成会等尺寸就绪", async ({ page }) => {
+    await page.addInitScript(() => {
+      const original = window.createImageBitmap.bind(window);
+      window.createImageBitmap = async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        return original(...args);
+      };
+    });
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+    await page.getByTestId("background-image-input").setInputFiles(SAMPLE_PAGE);
+    const cancel = page.getByRole("button", { name: "取消" });
+    await expect(cancel).toBeVisible();
+    await cancel.click();
+
+    const result = await callTool(page, "handwriting_generate", { text: "字" });
+    expect(result.status).toBe("success");
+    expect(result.settings.background_image.width).toBeGreaterThan(0);
+    expect(result.settings.background_image.height).toBeGreaterThan(0);
+  });
+
+  test("背景图尺寸读取失败时拒绝生成", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.createImageBitmap = async () => {
+        throw new Error("decode failed");
+      };
+    });
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+    await page.getByTestId("background-image-input").setInputFiles(SAMPLE_PAGE);
+    const cancel = page.getByRole("button", { name: "取消" });
+    await expect(cancel).toBeVisible();
+    await cancel.click();
+
+    const result = await callTool(page, "handwriting_generate", { text: "字" });
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("background_image_unreadable");
+  });
+
   test("冷却期间清空页面尺寸会在提交前被拦截", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
