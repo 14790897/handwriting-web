@@ -344,6 +344,67 @@ test.describe("WebMCP 工具", () => {
     expect(result.settings.background_image.height).toBeGreaterThan(0);
   });
 
+  test("背景图解码等待期间改坏字号/行距，提交前会被拦截", async ({ page }) => {
+    await page.addInitScript(() => {
+      const original = window.createImageBitmap.bind(window);
+      let calls = 0;
+      window.createImageBitmap = (...args) => {
+        calls += 1;
+        if (calls === 1) return original(...args);
+        return new Promise((resolve, reject) => {
+          window.__resolveBgDecode = () => original(...args).then(resolve, reject);
+        });
+      };
+    });
+    await openHome(page);
+    await waitForTools(page);
+    await establishCooldown(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+
+    const buffer = fs.readFileSync(SAMPLE_PAGE);
+    await page.getByTestId("background-image-input").setInputFiles({
+      name: "bg-a.png",
+      mimeType: "image/png",
+      buffer,
+    });
+    const cancelA = page.getByRole("button", { name: "取消" });
+    await expect(cancelA).toBeVisible();
+    await cancelA.click();
+
+    let requested = false;
+    await page.route("**/api/generate_handwriting", (route) => {
+      requested = true;
+      return route.abort();
+    });
+
+    await page.evaluate(() => {
+      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      window.__generatePromise = tool.execute({ text: "字" });
+    });
+
+    // 冷却期间换成第二张图；这张图的解码被挂住，提交前的等待才会真正发生
+    await page.getByTestId("background-image-input").setInputFiles({
+      name: "bg-b.png",
+      mimeType: "image/png",
+      buffer,
+    });
+    const cancelB = page.getByRole("button", { name: "取消" });
+    await expect(cancelB).toBeVisible();
+    await cancelB.click();
+    await page.waitForFunction(() => typeof window.__resolveBgDecode === "function");
+
+    // 冷却结束后、背景图解码等待期间改坏字号/行距，再放行解码
+    await page.waitForTimeout(3500);
+    await page.getByTestId("font-size-input").fill("300");
+    await page.getByTestId("line-spacing-input").fill("100");
+    await page.evaluate(() => window.__resolveBgDecode());
+
+    const result = await page.evaluate(() => window.__generatePromise);
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("invalid_argument");
+    expect(requested).toBe(false);
+  });
+
   test("背景图尺寸读取失败时拒绝生成", async ({ page }) => {
     await page.addInitScript(() => {
       window.createImageBitmap = async () => {

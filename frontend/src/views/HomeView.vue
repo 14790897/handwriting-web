@@ -2349,6 +2349,18 @@ export default {
         throw new WebMcpError('background_image_unreadable', '无法读取背景图尺寸，请重新选择图片或提供 width/height。Unable to read the background image size; reselect it or provide width/height.');
       }
     },
+    async validateToolSettingsBeforeSubmit(input, signal) {
+      // 冷却/背景图解码期间用户都可能改设置或换图；每次 await 后重新应用并校验，
+      // 最后一轮不再 await，保证构建表单时使用的就是刚校验过的状态
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+      await this.ensureBackgroundSizeReady(signal);
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+      await this.ensureBackgroundSizeReady(signal);
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+    },
     getSelectedFontName() {
       if (!this.hasFonts()) return null;
       const option = this.options[Number(this.selectedOption) - 1];
@@ -2604,11 +2616,7 @@ export default {
         throwIfAborted(signal);
 
         await this.waitForGenerateCooldown(signal);
-        // 冷却期间用户可能改了文本、尺寸或字体：重新应用工具参数并复核，
-        // 避免提交时页面尺寸已被清空，或字号/行距等跨字段约束被破坏
-        this.applyToolSettingsToState(input);
-        this.validateEffectivePageSettings();
-        await this.ensureBackgroundSizeReady(signal);
+        await this.validateToolSettingsBeforeSubmit(input, signal);
         this.setTextFromTool(text);
         if ((!this.width || !this.height) && !this.backgroundImage) {
           throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
