@@ -604,7 +604,7 @@ import TextInput from './TextInput.vue';
 import ChineseLetterFormatter from '../components/ChineseLetterFormatter.vue';
 import GenerationStatus from '../components/GenerationStatus.vue';
 import { hasDesktopBridge } from '../desktop';
-import { MAX_PAGES, buildPageLimitDialog, estimatePageCount as estimatePageCountUtil, exceedsPageLimit, pageCapacity } from '../utils/pageLimit.mjs';
+import { MAX_PAGES, buildPageLimitDialog, estimatePageCount as estimatePageCountUtil, exceedsPageLimit, truncateTextToPages as truncateTextToPagesUtil } from '../utils/pageLimit.mjs';
 import { createHandwritingWebMcpRegistration, WebMcpError } from '../webmcp';
 import Swal from 'sweetalert2';
 
@@ -733,6 +733,8 @@ export default {
       // 本次会话上传过的字体：切换内置字体后仍保留 File，工具再次选中时可恢复
       uploadedFontFiles: {},
       backgroundImage: null,
+      // 上传背景图的实际像素尺寸；没有显式宽高时用它估算页数
+      backgroundImageSize: null,
       fontSize: 124,
       lineSpacing: 200,
       fill: "(0, 0, 0, 255)",
@@ -1967,6 +1969,7 @@ export default {
       // this.text = '';13213不能删除，会导致文字为空，但是输入框没有清除
       this.fontFile = null;
       this.backgroundImage = null;
+      this.backgroundImageSize = null;
       this.fontSize = 124;
       this.lineSpacing = 200;
       this.fill = "(0, 0, 0, 255)";
@@ -2037,10 +2040,25 @@ export default {
     },
     onBackgroundImageChange(event) {
       this.clearSelectedPreset();
+      const file = event.target.files[0];
       // 当用户选择了一个新的背景图片文件时，更新 selectedImageFileName，由于这边直接触发函数了，所以localstorage可以在这里修改，
       //之前因为文字不能触发函数，所以要放在watch里面
-      this.selectedImageFileName = event.target.files[0].name;
-      this.backgroundImage = event.target.files[0];
+      this.selectedImageFileName = file.name;
+      this.backgroundImage = file;
+      this.backgroundImageSize = null;
+      if (typeof createImageBitmap === "function") {
+        createImageBitmap(file).then((bitmap) => {
+          // 解码是异步的；期间又换了/清了图片就丢弃这次结果
+          if (this.backgroundImage !== file) {
+            if (typeof bitmap.close === "function") bitmap.close();
+            return;
+          }
+          this.backgroundImageSize = { width: bitmap.width, height: bitmap.height };
+          if (typeof bitmap.close === "function") bitmap.close();
+        }).catch(() => {
+          this.backgroundImageSize = null;
+        });
+      }
       // 由于文件无法在浏览器存储，所以下面的代码无效 7.15
       // localStorage.setItem('backgroundImage', JSON.stringify(this.backgroundImage));
       // if (localStorage.getItem('backgroundImage')) {
@@ -2137,6 +2155,7 @@ export default {
       // 清空存储图像信息的变量
       this.selectedImageFileName = null;
       this.backgroundImage = null;
+      this.backgroundImageSize = null;
       // 清空文件输入框
       this.$refs.imageFileInput.value = null;
     },
@@ -2153,9 +2172,16 @@ export default {
 
     // 页面尺寸/边距统一从这里取，估算与截断共用同一组值
     getPageMetrics() {
+      let width = this.width;
+      let height = this.height;
+      // 背景图模式下页面大小由图片决定；没有显式宽高时用图片实际尺寸估算
+      if ((!width || !height) && this.backgroundImage && this.backgroundImageSize) {
+        width = this.backgroundImageSize.width;
+        height = this.backgroundImageSize.height;
+      }
       return {
-        width: this.width,
-        height: this.height,
+        width,
+        height,
         fontSize: this.fontSize,
         lineSpacing: this.lineSpacing,
         marginTop: this.marginTop,
@@ -2200,22 +2226,16 @@ export default {
         return;
       }
 
-      const { charsPerPage } = pageCapacity(this.getPageMetrics());
-      // 页面放不下任何字时不截断，交给页数检查/后端报错
-      if (!Number.isFinite(charsPerPage) || charsPerPage <= 0) return;
+      const originalLength = this.text.length;
+      const truncated = truncateTextToPagesUtil(this.text, maxPages, this.getPageMetrics());
+      if (truncated === this.text) return;
 
-      const maxChars = charsPerPage * maxPages;
-      if (this.text.length > maxChars) {
-        const originalLength = this.text.length;
-        this.text = this.text.substring(0, maxChars);
-        console.log('文本截断:', {
-          originalLength,
-          truncatedLength: this.text.length,
-          maxPages,
-          charsPerPage,
-          maxChars
-        });
-      }
+      this.text = truncated;
+      console.log('文本截断:', {
+        originalLength,
+        truncatedLength: this.text.length,
+        maxPages,
+      });
     },
 
     // 启动冷却时间定时器
@@ -2325,6 +2345,13 @@ export default {
         underlined: Boolean(this.isUnderlined),
         english_spacing: Boolean(this.enableEnglishSpacing),
         transparent_background: Boolean(this.transparentBackground),
+        background_image: this.backgroundImage
+          ? {
+              name: this.backgroundImage.name || null,
+              width: this.backgroundImageSize ? this.backgroundImageSize.width : null,
+              height: this.backgroundImageSize ? this.backgroundImageSize.height : null,
+            }
+          : null,
       };
     },
     async webMcpListFonts() {
@@ -2412,27 +2439,7 @@ export default {
         next[name] = value;
       });
 
-      const fontSize = next.font_size ?? Number(this.fontSize);
-      const lineSpacing = next.line_spacing ?? Number(this.lineSpacing);
-      if (Number.isFinite(fontSize) && Number.isFinite(lineSpacing) && fontSize > lineSpacing) {
-        throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
-      }
-
-      const width = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
-      const height = next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
-      if ((width === null) !== (height === null)) {
-        throw new WebMcpError('invalid_argument', 'width 和 height 必须同时提供或同时省略。Provide width and height together.');
-      }
-
-      const marginTop = next.margin_top ?? Number(this.marginTop);
-      const marginBottom = next.margin_bottom ?? Number(this.marginBottom);
-      if (
-        Number.isFinite(width) && Number.isFinite(height) && height &&
-        Number.isFinite(marginTop) && Number.isFinite(marginBottom) && Number.isFinite(lineSpacing) &&
-        marginTop + lineSpacing + marginBottom > height
-      ) {
-        throw new WebMcpError('invalid_argument', '上边距 + 行距 + 下边距不能大于页面高度。Top margin + line spacing + bottom margin must not exceed height.');
-      }
+      this.validateEffectivePageSettings(next);
 
       if (next.font !== undefined) {
         const uploadedFile = this.uploadedFontFiles[next.font];
@@ -2460,6 +2467,42 @@ export default {
           this[field] = next[name];
         }
       });
+    },
+    // 校验应用后的最终页面设置：既用工具参数（next），也用于冷却期间用户手改后的当前状态
+    validateEffectivePageSettings(next = {}) {
+      const width = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
+      const height = next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
+      const fontSize = next.font_size ?? Number(this.fontSize);
+      const lineSpacing = next.line_spacing ?? Number(this.lineSpacing);
+      const marginTop = next.margin_top ?? Number(this.marginTop);
+      const marginBottom = next.margin_bottom ?? Number(this.marginBottom);
+      const marginLeft = next.margin_left ?? Number(this.marginLeft);
+      const marginRight = next.margin_right ?? Number(this.marginRight);
+
+      if (width !== null && (!Number.isFinite(width) || width < 100 || width > 20000)) {
+        throw new WebMcpError('invalid_argument', 'width 必须在 100 到 20000 之间。width must be between 100 and 20000.');
+      }
+      if (height !== null && (!Number.isFinite(height) || height < 100 || height > 20000)) {
+        throw new WebMcpError('invalid_argument', 'height 必须在 100 到 20000 之间。height must be between 100 and 20000.');
+      }
+      if (!Number.isFinite(fontSize) || fontSize < 10 || fontSize > 400) {
+        throw new WebMcpError('invalid_argument', 'font_size 必须在 10 到 400 之间。font_size must be between 10 and 400.');
+      }
+      if (!Number.isFinite(lineSpacing) || lineSpacing < 10 || lineSpacing > 2000) {
+        throw new WebMcpError('invalid_argument', 'line_spacing 必须在 10 到 2000 之间。line_spacing must be between 10 and 2000.');
+      }
+      if ([marginTop, marginBottom, marginLeft, marginRight].some((value) => !Number.isFinite(value) || value < 0 || value > 5000)) {
+        throw new WebMcpError('invalid_argument', '边距必须在 0 到 5000 之间。Margins must be between 0 and 5000.');
+      }
+      if ((width === null) !== (height === null)) {
+        throw new WebMcpError('invalid_argument', 'width 和 height 必须同时提供或同时省略。Provide width and height together.');
+      }
+      if (fontSize > lineSpacing) {
+        throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
+      }
+      if (width !== null && height !== null && marginTop + lineSpacing + marginBottom > height) {
+        throw new WebMcpError('invalid_argument', '上边距 + 行距 + 下边距不能大于页面高度。Top margin + line spacing + bottom margin must not exceed height.');
+      }
     },
     setTextFromTool(text) {
       this.text = text;
@@ -2539,6 +2582,7 @@ export default {
         // 冷却期间用户可能改了文本、尺寸或字体：重新应用工具参数并复核，
         // 避免提交时页面尺寸已被清空，或字号/行距等跨字段约束被破坏
         this.applyToolSettingsToState(input);
+        this.validateEffectivePageSettings();
         this.setTextFromTool(text);
         if ((!this.width || !this.height) && !this.backgroundImage) {
           throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');

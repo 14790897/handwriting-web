@@ -49,10 +49,45 @@ export function pageCapacity({
 
 export function estimatePageCount(text, options) {
   if (!text || text.length === 0) return 0;
-  const { charsPerPage } = pageCapacity(options);
-  // 页面放不下任何字时返回 Infinity，调用方的超额判断会直接拦截
-  if (!Number.isFinite(charsPerPage) || charsPerPage <= 0) return Infinity;
-  return Math.ceil(text.length / charsPerPage);
+  const { charsPerLine, linesPerPage } = pageCapacity(options);
+  if (!Number.isFinite(charsPerLine) || charsPerLine <= 0 || !Number.isFinite(linesPerPage) || linesPerPage <= 0) {
+    // 页面放不下任何字时返回 Infinity，调用方的超额判断会直接拦截
+    return Infinity;
+  }
+  // 显式换行会强制另起一行；每个片段再按每行字符数折算占用的行数
+  let totalLines = 0;
+  for (const segment of String(text).split("\n")) {
+    totalLines += Math.max(1, Math.ceil(segment.length / charsPerLine));
+  }
+  return Math.ceil(totalLines / linesPerPage);
+}
+
+// 按"实际行数"截断：显式换行和自动换行都占行，和 estimatePageCount 用同一套口径。
+export function truncateTextToPages(text, maxPages, options) {
+  if (!text) return text;
+  const { charsPerLine, linesPerPage } = pageCapacity(options);
+  if (!Number.isFinite(charsPerLine) || charsPerLine <= 0 || !Number.isFinite(linesPerPage) || linesPerPage <= 0) {
+    return text;
+  }
+
+  const maxLines = linesPerPage * maxPages;
+  let usedLines = 0;
+  const kept = [];
+  for (const segment of String(text).split("\n")) {
+    const remaining = maxLines - usedLines;
+    if (remaining <= 0) break;
+    const lines = Math.max(1, Math.ceil(segment.length / charsPerLine));
+    if (lines <= remaining) {
+      kept.push(segment);
+      usedLines += lines;
+      continue;
+    }
+    // 这一段放不下：只保留剩余行数能容纳的字符
+    kept.push(segment.slice(0, remaining * charsPerLine));
+    usedLines = maxLines;
+    break;
+  }
+  return kept.join("\n");
 }
 
 // 页数限制弹窗的文案。提到页数的地方一律从 MAX_PAGES 取，
