@@ -103,7 +103,7 @@
           <label for="heightInput">{{ $t('message.height') }}:</label>
           <input id="heightInput" type="number" v-model="height" data-testid="height-input" :disabled="isBackgroundImageSpecified"
             :title="isBackgroundImageSpecified ? $t('message.backgroundImageSpecified') : ''" />
-          <button type="button" class="close" aria-label="Close" @click="clearDimensions">
+          <button type="button" class="close" aria-label="Close" data-testid="clear-dimensions-btn" @click="clearDimensions">
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
@@ -395,7 +395,7 @@
             <input type="number" v-model="height" data-testid="height-input" :disabled="isBackgroundImageSpecified"
               :title="isBackgroundImageSpecified ? $t('message.backgroundImageSpecified') : ''" />
           </label>
-          <button type="button" class="close" aria-label="Close" @click="clearDimensions">
+          <button type="button" class="close" aria-label="Close" data-testid="clear-dimensions-btn" @click="clearDimensions">
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
@@ -604,7 +604,8 @@ import TextInput from './TextInput.vue';
 import ChineseLetterFormatter from '../components/ChineseLetterFormatter.vue';
 import GenerationStatus from '../components/GenerationStatus.vue';
 import { hasDesktopBridge } from '../desktop';
-import { MAX_PAGES, buildPageLimitDialog, exceedsPageLimit } from '../utils/pageLimit.mjs';
+import { MAX_PAGES, buildPageLimitDialog, estimatePageCount as estimatePageCountUtil, exceedsPageLimit, truncateTextToPages as truncateTextToPagesUtil } from '../utils/pageLimit.mjs';
+import { createHandwritingWebMcpRegistration, WebMcpError } from '../webmcp';
 import Swal from 'sweetalert2';
 
 const BUILTIN_PRESETS = {
@@ -650,6 +651,72 @@ const KEYBOARD_RESIZE_STEP = 20;
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
+// 把调用方的 AbortSignal 与 HomeView 自己的执行信号合并。WebMCP 需要 Chrome 149+，
+// 而 AbortSignal.any 从 Chrome 116 起就有，不需要再写 polyfill。
+function combineAbortSignals(...signals) {
+  const active = signals.filter(Boolean);
+  if (active.length === 0) return undefined;
+  if (active.length === 1) return active[0];
+  return AbortSignal.any(active);
+}
+
+// 可被 AbortSignal 打断的等待；取消会立刻释放 waiter，而不是等超时
+function waitWithSignal(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new WebMcpError('cancelled', '生成已取消。Cancelled.'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(new WebMcpError('cancelled', '生成已取消。Cancelled.'));
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) {
+    throw new WebMcpError('cancelled', '生成已取消。Cancelled.');
+  }
+}
+
+// 清空的边距输入按 0 处理；校验、工具读数和表单提交必须用同一个口径，
+// 否则会出现"校验说是 0、提交却是空串"导致后端 int('') 失败。
+function normalizeMargin(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  return value;
+}
+
+// 等待共享任务（如字体请求）完成，但允许当前执行单独取消。
+// 取消只结束这一位等待者，不会中止共享请求本身，其他调用方仍可复用。
+async function waitForSharedTask(promise, signal) {
+  if (!promise) return;
+  if (!signal) {
+    try {
+      await promise;
+    } catch (error) {
+      // 共享请求的失败由调用方根据结果处理
+    }
+    return;
+  }
+  throwIfAborted(signal);
+  let onAbort = null;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(new WebMcpError('cancelled', '生成已取消。Cancelled.'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    await Promise.race([promise.catch(() => {}), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export default {
   // props: {
   //   login_delete_message: {
@@ -670,7 +737,11 @@ export default {
       // 页面底部展示的版本号，来自 /api/version；取不到就不显示
       appVersion: "",
       fontFile: null,
+      // 本次会话上传过的字体：切换内置字体后仍保留 File，工具再次选中时可恢复
+      uploadedFontFiles: {},
       backgroundImage: null,
+      // 上传背景图的实际像素尺寸；没有显式宽高时用它估算页数
+      backgroundImageSize: null,
       fontSize: 124,
       lineSpacing: 200,
       fill: "(0, 0, 0, 255)",
@@ -695,6 +766,7 @@ export default {
       errorMessage: '',  // 错误消息
       message: '',  // 提示消息
       uploadMessage: '',  // 上传提示消息
+      uploadToastElement: null,  // 当前上传提示对应的 toast，清空消息时只关它
       lastPdfDownloadBytes: 0,  // 最近一次 PDF 下载的字节数，供 e2e 核对
       downloadSavedPath: '',  // 桌面版：主进程回传的最后一次下载的绝对路径，网页版永远是空
       selectedFontFileName: '',
@@ -718,6 +790,8 @@ export default {
       isExpanded: false,
       // 生成状态控制
       isGenerating: false,
+      // WebMCP 工具从占位到提交完成期间也视为忙碌，页面按钮要一起禁用
+      webMcpBusy: false,
       lastGenerateTime: 0,
       generateCooldown: 3000, // 3秒冷却时间
       cooldownTimer: null,
@@ -800,25 +874,10 @@ export default {
       this.appVersion = '';
     });
 
-    this.$http.get('/api/fonts_info').then(response => {
-      this.options = response.data.map((font, index) => {
-        return { value: String(index + 1), text: font };
-      });
-      const selected = this.builtinPresets[this.selectedPreset];
-      if (selected && !this.applyPresetFont(selected.fontName)) {
-        this.clearSelectedPreset();
-      }
-    }).catch(error => {
-      if (error.response && error.response.data) {
-        this.errorMessage = error.response.data.error;
-        this.message = '';
-        this.uploadMessage = '';
-      } else {
-        this.errorMessage = error;
-        this.message = '';
-        this.uploadMessage = '';
-      }
-    });
+    // WebMCP 工具可能在字体列表回来之前就被调用；保存 Promise 让工具等待，
+    // 初始加载失败后工具侧还可以触发一次重试（见 ensureFontsReady）
+    this.fontsPromise = this.loadFonts();
+    this.fontsPromise.catch(() => {});
     console.log('options' + this.options)
   },
   computed: {
@@ -845,7 +904,7 @@ export default {
     shouldDisableButtons() {
       // 字体列表还没回来时不能点：请求里要取 options[selectedOption - 1].text
       if (!Array.isArray(this.options) || this.options.length === 0) return true;
-      return this.isGenerating || this.isInCooldownPeriod || this.queueFullCountdown > 0;
+      return this.isGenerating || this.isInCooldownPeriod || this.queueFullCountdown > 0 || this.webMcpBusy;
     },
 
     // 队列满进度条（从100%倒减到0%）
@@ -914,13 +973,21 @@ export default {
     uploadMessage(newVal) {
       if (newVal) {
         this.$swal.fire({
-          ...this.toastBase(),
+          ...this.toastBase((toast) => {
+            this.uploadToastElement = toast;
+          }),
           icon: 'info',
           title: newVal,
           timer: false, // 上传提示保持显示
           showClass: { popup: 'swal2-show' },
           hideClass: { popup: 'swal2-hide' },
         });
+      } else if (this.uploadToastElement && document.body.contains(this.uploadToastElement)) {
+        // 只关闭这次上传自己的 toast；如果已被别的提示替换，元素已脱离 DOM，不要误关新的
+        this.$swal.close();
+        this.uploadToastElement = null;
+      } else {
+        this.uploadToastElement = null;
       }
     },
     queueFullCountdown(newVal) {
@@ -1461,74 +1528,68 @@ export default {
         this.uploadMessage = `${taskMessage} Task ID: ${taskId}`;
       }
     },
-    async waitForTaskViaWebSocket(taskId, timeoutMs = 5 * 60 * 1000) {
+    async waitForTaskViaWebSocket(taskId, timeoutMs = 5 * 60 * 1000, signal) {
       return new Promise((resolve, reject) => {
         let isSettled = false;
         const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
         const wsUrl = `${protocol}://${window.location.host}/api/generate_handwriting/ws/${taskId}`;
         const socket = new WebSocket(wsUrl);
 
-        const timeoutId = setTimeout(() => {
+        const finish = (settle, value) => {
           if (isSettled) return;
           isSettled = true;
+          clearTimeout(timeoutId);
+          if (signal) signal.removeEventListener('abort', onAbort);
           try {
             socket.close();
           } catch (e) {
             // ignore close errors
           }
-          reject(new Error('WebSocket任务等待超时'));
-        }, timeoutMs);
+          settle(value);
+        };
+
+        const onAbort = () => finish(reject, new WebMcpError('cancelled', '生成已取消。Cancelled.'));
+        const timeoutId = setTimeout(() => finish(reject, new Error('WebSocket任务等待超时')), timeoutMs);
+
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
 
         socket.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
             if (data?.status === 'error') {
-              if (isSettled) return;
-              isSettled = true;
-              clearTimeout(timeoutId);
-              socket.close();
-              reject(new Error(data?.message || '任务不存在'));
+              finish(reject, new Error(data?.message || '任务不存在'));
               return;
             }
 
             this.updateTaskUploadMessage(data, taskId);
             if (data?.task_status === 'completed') {
-              if (isSettled) return;
-              isSettled = true;
-              clearTimeout(timeoutId);
-              socket.close();
-              resolve();
+              finish(resolve);
             } else if (data?.task_status === 'failed') {
-              if (isSettled) return;
-              isSettled = true;
-              clearTimeout(timeoutId);
-              socket.close();
-              reject(new Error(data?.error_message || '任务执行失败'));
+              finish(reject, new Error(data?.error_message || '任务执行失败'));
             }
           } catch (e) {
             // ignore malformed payload
           }
         };
 
-        socket.onerror = () => {
-          if (isSettled) return;
-          isSettled = true;
-          clearTimeout(timeoutId);
-          reject(new Error('WebSocket连接失败'));
-        };
-
-        socket.onclose = () => {
-          if (isSettled) return;
-          isSettled = true;
-          clearTimeout(timeoutId);
-          reject(new Error('WebSocket连接已关闭'));
-        };
+        socket.onerror = () => finish(reject, new Error('WebSocket连接失败'));
+        socket.onclose = () => finish(reject, new Error('WebSocket连接已关闭'));
       });
     },
-    async pollGenerationTask(taskId, timeoutMs = 5 * 60 * 1000, intervalMs = 1500) {
+    async pollGenerationTask(taskId, timeoutMs = 5 * 60 * 1000, intervalMs = 1500, signal) {
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
-        const statusResponse = await this.$http.get(`/api/generate_handwriting/task/${taskId}`);
+        throwIfAborted(signal);
+        const statusResponse = await this.$http.get(
+          `/api/generate_handwriting/task/${taskId}`,
+          signal ? { signal } : undefined
+        );
         const taskStatus = statusResponse.data?.task_status;
         this.updateTaskUploadMessage(statusResponse.data, taskId);
         if (taskStatus === 'completed') {
@@ -1537,8 +1598,10 @@ export default {
         if (taskStatus === 'failed') {
           throw new Error(statusResponse.data?.error_message || '任务执行失败');
         }
-        await new Promise(resolve => setTimeout(resolve, intervalMs));
+        await waitWithSignal(intervalMs, signal);
       }
+      // 最后一次等待可能刚好跨过 deadline；先看取消，再报超时
+      throwIfAborted(signal);
       throw new Error('任务处理超时，请重试');
     },
     // 桌面版的文件由 Electron 自己落盘，路径随后由主进程回传；网页版我们拿不到路径，
@@ -1571,6 +1634,8 @@ export default {
         // 将预览图像的 URL 保存到数据属性中
         this.previewImage = blobUrl;
         this.previewImages = [blobUrl];
+        // 单页结果会替换掉多页预览；索引不归零会读到不存在的下一页
+        this.currentPreviewIndex = 0;
         // 设置提示信息
         this.message = '预览图像已加载。';//显示message时，隐藏其他提示信息
         this.uploadMessage = '';
@@ -1615,11 +1680,56 @@ export default {
         console.error(`Unexpected response type: ${contentType}, ${response.data}`);
       }
     },
+    // 生成请求的表单字段集中在这里：页面按钮与 WebMCP 工具共用，避免两处字段漂移
+    buildGenerationFormData({ preview, pdfSave, allowFullPreview }) {
+      const formData = new FormData();
+      formData.append("text", this.text);
+      // 只有当用户选择的字体文件名与字体下拉选项中的字体文件名相同时，才上传字体文件7.5
+      if (this.options[this.selectedOption - 1].text == this.selectedFontFileName) {
+        formData.append("font_file", this.fontFile);
+      }
+      formData.append("background_image", this.backgroundImage);
+      formData.append("font_size", this.fontSize);
+      formData.append("line_spacing", this.lineSpacing);
+      formData.append("fill", this.fill);
+      if (this.width) {
+        formData.append("width", this.width);
+      }
+      if (this.height) {
+        formData.append("height", this.height);
+      }
+      formData.append("top_margin", normalizeMargin(this.marginTop));
+      formData.append("bottom_margin", normalizeMargin(this.marginBottom));
+      formData.append("left_margin", normalizeMargin(this.marginLeft));
+      formData.append("right_margin", normalizeMargin(this.marginRight));
+      formData.append("line_spacing_sigma", this.lineSpacingSigma);
+      formData.append("font_size_sigma", this.fontSizeSigma);
+      formData.append("word_spacing_sigma", this.wordSpacingSigma);
+      formData.append("end_chars", this.endChars);
+      formData.append("perturb_x_sigma", this.perturbXSigma);
+      formData.append("perturb_y_sigma", this.perturbYSigma);
+      formData.append("perturb_theta_sigma", this.perturbThetaSigma);
+      formData.append("word_spacing", this.wordSpacing);
+      formData.append("preview", preview.toString());
+      formData.append("font_option", this.options[this.selectedOption - 1].text);
+      formData.append("strikethrough_length_sigma", this.strikethrough_length_sigma);
+      formData.append("strikethrough_angle_sigma", this.strikethrough_angle_sigma);
+      formData.append("strikethrough_width_sigma", this.strikethrough_width_sigma);
+      formData.append("strikethrough_probability", this.strikethrough_probability);
+      formData.append("strikethrough_width", this.strikethrough_width);
+      formData.append("ink_depth_sigma", this.ink_depth_sigma);
+      formData.append("pdf_save", pdfSave.toString());
+      formData.append("isUnderlined", this.isUnderlined.toString());
+      formData.append("enableEnglishSpacing", this.enableEnglishSpacing.toString());
+      formData.append("transparent_background", this.transparentBackground.toString());
+      formData.append("full_preview", allowFullPreview.toString());
+      return formData;
+    },
     async generateHandwriting(preview = false, pdf_save = false) {
       // console.log('pdf_save', pdf_save)
 
-      // 检查是否正在生成
-      if (this.isGenerating) {
+      // 检查是否正在生成（页面按钮与 WebMCP 工具共用同一个所有权标记）
+      if (this.isGenerating || this.webMcpBusy) {
         this.$swal.fire({
           icon: 'warning',
           title: '正在生成中，请稍候...',
@@ -1737,51 +1847,14 @@ export default {
       console.log('内容正在上传并处理…');
       this.message = '';
       this.errorMessage = '';
-      const formData = new FormData();
-      formData.append("text", this.text);
-      // 只有当用户选择的字体文件名与字体下拉选项中的字体文件名相同时，才上传字体文件7.5
-      if (this.options[this.selectedOption - 1].text == this.selectedFontFileName) {
-        formData.append("font_file", this.fontFile);
-      }
-      formData.append("background_image", this.backgroundImage);
-      formData.append("font_size", this.fontSize);
-      formData.append("line_spacing", this.lineSpacing);
-      formData.append("fill", this.fill);
-      if (this.width) {
-        formData.append("width", this.width);
-      }
-      if (this.height) {
-        formData.append("height", this.height);
-      }
-      formData.append("top_margin", this.marginTop);
-      formData.append("bottom_margin", this.marginBottom);
-      formData.append("left_margin", this.marginLeft);
-      formData.append("right_margin", this.marginRight);
-      formData.append("line_spacing_sigma", this.lineSpacingSigma);
-      formData.append("font_size_sigma", this.fontSizeSigma);
-      formData.append("word_spacing_sigma", this.wordSpacingSigma);
-      formData.append("end_chars", this.endChars);
-      formData.append("perturb_x_sigma", this.perturbXSigma);
-      formData.append("perturb_y_sigma", this.perturbYSigma);
-      formData.append("perturb_theta_sigma", this.perturbThetaSigma);
-      formData.append("word_spacing", this.wordSpacing);
-      formData.append("preview", this.preview.toString());
-      formData.append("font_option", this.options[this.selectedOption - 1].text);
-      formData.append("strikethrough_length_sigma", this.strikethrough_length_sigma);
-      formData.append("strikethrough_angle_sigma", this.strikethrough_angle_sigma);
-      formData.append("strikethrough_width_sigma", this.strikethrough_width_sigma);
-      formData.append("strikethrough_probability", this.strikethrough_probability);
-      formData.append("strikethrough_width", this.strikethrough_width);
-      formData.append("ink_depth_sigma", this.ink_depth_sigma);
-      formData.append("pdf_save", pdf_save.toString());
-      formData.append("isUnderlined", this.isUnderlined.toString());
-      formData.append("enableEnglishSpacing", this.enableEnglishSpacing.toString());
-      formData.append("transparent_background", this.transparentBackground.toString());
-      
       // 根据环境与按钮决定是否启用多页预览
       const isDevEnv = process.env.NODE_ENV === 'development';
       const allowFullPreview = isDevEnv && this.enableFullPreview && preview;
-      formData.append("full_preview", allowFullPreview.toString());
+      const formData = this.buildGenerationFormData({
+        preview,
+        pdfSave: pdf_save,
+        allowFullPreview,
+      });
 
       for (let pair of formData.entries()) {
         console.log(pair[0] + ', ' + pair[1]);
@@ -1903,6 +1976,8 @@ export default {
       // this.text = '';13213不能删除，会导致文字为空，但是输入框没有清除
       this.fontFile = null;
       this.backgroundImage = null;
+      this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
       this.fontSize = 124;
       this.lineSpacing = 200;
       this.fill = "(0, 0, 0, 255)";
@@ -1973,10 +2048,29 @@ export default {
     },
     onBackgroundImageChange(event) {
       this.clearSelectedPreset();
+      const file = event.target.files[0];
       // 当用户选择了一个新的背景图片文件时，更新 selectedImageFileName，由于这边直接触发函数了，所以localstorage可以在这里修改，
       //之前因为文字不能触发函数，所以要放在watch里面
-      this.selectedImageFileName = event.target.files[0].name;
-      this.backgroundImage = event.target.files[0];
+      this.selectedImageFileName = file.name;
+      this.backgroundImage = file;
+      this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
+      if (typeof createImageBitmap === "function") {
+        this.backgroundImageSizePromise = createImageBitmap(file).then((bitmap) => {
+          // 解码是异步的；期间又换了/清了图片就丢弃这次结果
+          if (this.backgroundImage !== file) {
+            if (typeof bitmap.close === "function") bitmap.close();
+            return;
+          }
+          this.backgroundImageSize = { width: bitmap.width, height: bitmap.height };
+          if (typeof bitmap.close === "function") bitmap.close();
+        }).catch(() => {
+          // 旧图片的解码失败不能清掉新图片的尺寸
+          if (this.backgroundImage === file) {
+            this.backgroundImageSize = null;
+          }
+        });
+      }
       // 由于文件无法在浏览器存储，所以下面的代码无效 7.15
       // localStorage.setItem('backgroundImage', JSON.stringify(this.backgroundImage));
       // if (localStorage.getItem('backgroundImage')) {
@@ -2030,6 +2124,7 @@ export default {
       // 当用户选择了一个新的字体文件时，更新 selectedFontFileName
       this.selectedFontFileName = event.target.files[0].name;
       this.fontFile = event.target.files[0];
+      this.uploadedFontFiles[this.selectedFontFileName] = this.fontFile;
       // 创建一个新的 option 对象
       const newOption = {
         value: String(this.options.length + 1), // 使用 options 数组的长度 + 1 作为新选项的 value
@@ -2072,6 +2167,8 @@ export default {
       // 清空存储图像信息的变量
       this.selectedImageFileName = null;
       this.backgroundImage = null;
+      this.backgroundImageSize = null;
+      this.backgroundImageSizePromise = null;
       // 清空文件输入框
       this.$refs.imageFileInput.value = null;
     },
@@ -2086,48 +2183,30 @@ export default {
       return window.location.hostname === 'handwrite.14790897.xyz';
     },
 
-    // 估算页数
-    estimatePageCount() {
-      if (!this.text || this.text.length === 0) {
-        return 0;
+    // 页面尺寸/边距统一从这里取，估算与截断共用同一组值
+    getPageMetrics() {
+      let width = this.width;
+      let height = this.height;
+      // 背景图模式下页面大小由图片决定；没有显式宽高时用图片实际尺寸估算
+      if ((!width || !height) && this.backgroundImage && this.backgroundImageSize) {
+        width = this.backgroundImageSize.width;
+        height = this.backgroundImageSize.height;
       }
+      return {
+        width,
+        height,
+        fontSize: this.fontSize,
+        lineSpacing: this.lineSpacing,
+        marginTop: Number(normalizeMargin(this.marginTop)),
+        marginBottom: Number(normalizeMargin(this.marginBottom)),
+        marginLeft: Number(normalizeMargin(this.marginLeft)),
+        marginRight: Number(normalizeMargin(this.marginRight)),
+      };
+    },
 
-      // 获取页面参数
-      const pageWidth = this.width || (this.backgroundImage ? 2481 : 2481); // 默认宽度
-      const pageHeight = this.height || (this.backgroundImage ? 3507 : 3507); // 默认高度
-      const fontSize = parseInt(this.fontSize) || 20;
-      const lineSpacing = parseInt(this.lineSpacing) || 30;
-      const marginTop = parseInt(this.marginTop) || 50;
-      const marginBottom = parseInt(this.marginBottom) || 50;
-      const marginLeft = parseInt(this.marginLeft) || 50;
-      const marginRight = parseInt(this.marginRight) || 50;
-
-      // 计算可用区域
-      const usableWidth = pageWidth - marginLeft - marginRight;
-      const usableHeight = pageHeight - marginTop - marginBottom;
-
-      // 估算每行字符数（粗略估算，中文字符按字体大小计算）
-      const avgCharWidth = fontSize * 0.8; // 中文字符宽度约为字体大小的0.8倍
-      const charsPerLine = Math.floor(usableWidth / avgCharWidth);
-
-      // 估算每页行数
-      const linesPerPage = Math.floor(usableHeight / lineSpacing);
-
-      // 估算每页字符数
-      const charsPerPage = charsPerLine * linesPerPage;
-
-      // 计算页数
-      const estimatedPages = Math.ceil(this.text.length / charsPerPage);
-
-      console.log('页数估算:', {
-        textLength: this.text.length,
-        charsPerLine,
-        linesPerPage,
-        charsPerPage,
-        estimatedPages
-      });
-
-      return estimatedPages;
+    // 估算页数
+    estimatePageCount(text = this.text) {
+      return estimatePageCountUtil(text, this.getPageMetrics());
     },
 
     // 显示页数限制对话框
@@ -2160,47 +2239,16 @@ export default {
         return;
       }
 
-      // 获取页面参数
-      const pageWidth = this.width || (this.backgroundImage ?2481 : 2481); // 默认宽度
-      const pageHeight = this.height || (this.backgroundImage ? 3507 : 3507); // 默认高度
-      const fontSize = parseInt(this.fontSize) || 20;
-      const lineSpacing = parseInt(this.lineSpacing) || 30;
-      const marginTop = parseInt(this.marginTop) || 50;
-      const marginBottom = parseInt(this.marginBottom) || 50;
-      const marginLeft = parseInt(this.marginLeft) || 50;
-      const marginRight = parseInt(this.marginRight) || 50;
+      const originalLength = this.text.length;
+      const truncated = truncateTextToPagesUtil(this.text, maxPages, this.getPageMetrics());
+      if (truncated === this.text) return;
 
-      // 计算可用区域
-      const usableWidth = pageWidth - marginLeft - marginRight;
-      const usableHeight = pageHeight - marginTop - marginBottom;
-
-      // 估算每行字符数
-      const avgCharWidth = fontSize * 0.8;
-      const charsPerLine = Math.floor(usableWidth / avgCharWidth);
-
-      // 估算每页行数
-      const linesPerPage = Math.floor(usableHeight / lineSpacing);
-
-      // 计算每页字符数
-      const charsPerPage = charsPerLine * linesPerPage;
-
-      // 计算最大字符数
-      const maxChars = charsPerPage * maxPages;
-
-      // 截断文本
-      if (this.text.length > maxChars) {
-        const originalLength = this.text.length;
-        this.text = this.text.substring(0, maxChars);
-
-        console.log('文本截断:', {
-          originalLength,
-          truncatedLength: this.text.length,
-          maxPages,
-          charsPerPage,
-          maxChars
-        });
-
-      }
+      this.text = truncated;
+      console.log('文本截断:', {
+        originalLength,
+        truncatedLength: this.text.length,
+        maxPages,
+      });
     },
 
     // 启动冷却时间定时器
@@ -2233,9 +2281,431 @@ export default {
       }, 1000);
     },
 
+    // ── WebMCP：把页面能力暴露给浏览器内的 AI 代理 ────────────────────
+    registerWebMcpTools() {
+      this.webMcpRegistration = createHandwritingWebMcpRegistration({
+        listFonts: () => this.webMcpListFonts(),
+        getSettings: () => this.webMcpGetSettings(),
+        applySettings: (input) => this.webMcpApplySettings(input),
+        generate: (input, signal) => this.webMcpGenerate(input, signal),
+      });
+      this.webMcpRegistration.ready.catch(error => {
+        console.warn('[WebMCP] 工具注册失败:', error);
+      });
+    },
+    loadFonts({ silent = false } = {}) {
+      return this.$http.get('/api/fonts_info').then(response => {
+        this.options = response.data.map((font, index) => {
+          return { value: String(index + 1), text: font };
+        });
+        const selected = this.builtinPresets[this.selectedPreset];
+        if (selected && !this.applyPresetFont(selected.fontName)) {
+          this.clearSelectedPreset();
+        }
+      }).catch(error => {
+        if (!silent) {
+          if (error.response && error.response.data) {
+            this.errorMessage = error.response.data.error;
+            this.message = '';
+            this.uploadMessage = '';
+          } else {
+            this.errorMessage = error;
+            this.message = '';
+            this.uploadMessage = '';
+          }
+        }
+        // 让 ensureFontsReady 知道这次加载失败，工具侧可以再试一次
+        throw error;
+      });
+    },
+    hasFonts() {
+      return Array.isArray(this.options) && this.options.length > 0;
+    },
+    async ensureFontsReady(signal) {
+      if (this.hasFonts()) return;
+      if (this.fontsPromise) {
+        await waitForSharedTask(this.fontsPromise, signal);
+      }
+      if (this.hasFonts()) return;
+      // 初始请求失败/结束但没有字体：允许工具再请求一次，并发调用共用同一次重试
+      if (!this.fontsRetryPromise) {
+        this.fontsRetryPromise = this.loadFonts({ silent: true }).finally(() => {
+          this.fontsRetryPromise = null;
+        });
+        this.fontsRetryPromise.catch(() => {});
+      }
+      await waitForSharedTask(this.fontsRetryPromise, signal);
+      if (!this.hasFonts()) {
+        throw new WebMcpError('fonts_unavailable', '字体列表加载失败，请稍后重试或刷新页面。Fonts failed to load; retry later or reload the page.');
+      }
+    },
+    async ensureBackgroundSizeReady(signal) {
+      // 背景图模式下页面大小由图片决定；没有同时指定宽高时，页数检查前必须等当前图片解码完成
+      if (!this.backgroundImage || (this.width && this.height)) return;
+      if (this.backgroundImageSizePromise) {
+        await waitForSharedTask(this.backgroundImageSizePromise, signal);
+      }
+      if (!this.backgroundImageSize) {
+        throw new WebMcpError('background_image_unreadable', '无法读取背景图尺寸，请重新选择图片或提供 width/height。Unable to read the background image size; reselect it or provide width/height.');
+      }
+    },
+    async validateToolSettingsBeforeSubmit(input, signal) {
+      // 冷却/背景图解码期间用户都可能改设置或换图；每次 await 后重新应用并校验，
+      // 最后一轮不再 await，保证构建表单时使用的就是刚校验过的状态
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+      await this.ensureBackgroundSizeReady(signal);
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+      await this.ensureBackgroundSizeReady(signal);
+      this.applyToolSettingsToState(input);
+      this.validateEffectivePageSettings();
+    },
+    getSelectedFontName() {
+      if (!this.hasFonts()) return null;
+      const option = this.options[Number(this.selectedOption) - 1];
+      return option ? option.text : null;
+    },
+    collectToolSettings() {
+      return {
+        font: this.getSelectedFontName(),
+        font_size: Number(this.fontSize),
+        line_spacing: Number(this.lineSpacing),
+        width: this.width === null || this.width === '' ? null : Number(this.width),
+        height: this.height === null || this.height === '' ? null : Number(this.height),
+        margin_top: Number(normalizeMargin(this.marginTop)),
+        margin_bottom: Number(normalizeMargin(this.marginBottom)),
+        margin_left: Number(normalizeMargin(this.marginLeft)),
+        margin_right: Number(normalizeMargin(this.marginRight)),
+        underlined: Boolean(this.isUnderlined),
+        english_spacing: Boolean(this.enableEnglishSpacing),
+        transparent_background: Boolean(this.transparentBackground),
+        background_image: this.backgroundImage
+          ? {
+              name: this.backgroundImage.name || null,
+              width: this.backgroundImageSize ? this.backgroundImageSize.width : null,
+              height: this.backgroundImageSize ? this.backgroundImageSize.height : null,
+            }
+          : null,
+      };
+    },
+    async webMcpListFonts() {
+      await this.ensureFontsReady();
+      return {
+        count: this.options.length,
+        selected: this.getSelectedFontName(),
+        fonts: this.options.map(option => option.text),
+      };
+    },
+    async webMcpGetSettings() {
+      await this.ensureFontsReady();
+      return {
+        settings: this.collectToolSettings(),
+        page_limit: this.isProductionSite() ? MAX_PAGES : null,
+      };
+    },
+    async webMcpApplySettings(input) {
+      await this.ensureFontsReady();
+      this.applyToolSettingsToState(input);
+      return { settings: this.collectToolSettings() };
+    },
+    // 工具参数用 snake_case，页面状态用 camelCase，这里统一校验后再落状态，
+    // 避免校验失败时留下改了一半的设置
+    applyToolSettingsToState(input = {}) {
+      // 背景图与显式宽高是互斥的两条路径：UI 会禁用宽高输入，工具也不能绕过去，
+      // 否则请求会同时带背景图和宽高，后端按宽高新建页面、把用户选的背景图丢掉
+      if (this.backgroundImage && (input.width !== undefined || input.height !== undefined)) {
+        throw new WebMcpError('background_image_active', '当前已选择背景图，不能再设置 width 和 height；请先移除背景图。A background image is active; remove it before setting width/height.');
+      }
+      const fieldMap = {
+        font_size: 'fontSize',
+        line_spacing: 'lineSpacing',
+        width: 'width',
+        height: 'height',
+        margin_top: 'marginTop',
+        margin_bottom: 'marginBottom',
+        margin_left: 'marginLeft',
+        margin_right: 'marginRight',
+        underlined: 'isUnderlined',
+        english_spacing: 'enableEnglishSpacing',
+        transparent_background: 'transparentBackground',
+      };
+      const limits = {
+        font_size: [10, 400],
+        line_spacing: [10, 2000],
+        width: [100, 20000],
+        height: [100, 20000],
+        margin_top: [0, 5000],
+        margin_bottom: [0, 5000],
+        margin_left: [0, 5000],
+        margin_right: [0, 5000],
+      };
+      const next = {};
+
+      if (input.font !== undefined) {
+        const fontName = String(input.font);
+        const match = this.options.find(option => option.text === fontName);
+        if (!match) {
+          throw new WebMcpError('unknown_font', `未知字体：${fontName}。可调用 handwriting_list_fonts 获取可用字体。Unknown font; call handwriting_list_fonts.`);
+        }
+        next.font = match.text;
+      }
+
+      Object.entries(limits).forEach(([name, [min, max]]) => {
+        const value = input[name];
+        if (value === undefined || value === null) return;
+        const parsed = Number(value);
+        if (!Number.isFinite(parsed)) {
+          throw new WebMcpError('invalid_argument', `${name} 必须是数字。${name} must be a number.`);
+        }
+        const rounded = Math.round(parsed);
+        if (rounded < min || rounded > max) {
+          throw new WebMcpError('invalid_argument', `${name} 必须在 ${min} 到 ${max} 之间。${name} must be between ${min} and ${max}.`);
+        }
+        next[name] = rounded;
+      });
+
+      ['underlined', 'english_spacing', 'transparent_background'].forEach((name) => {
+        const value = input[name];
+        if (value === undefined) return;
+        if (typeof value !== 'boolean') {
+          throw new WebMcpError('invalid_argument', `${name} 必须是布尔值。${name} must be a boolean.`);
+        }
+        next[name] = value;
+      });
+
+      this.validateEffectivePageSettings(next);
+
+      if (next.font !== undefined) {
+        const uploadedFile = this.uploadedFontFiles[next.font];
+        if (uploadedFile) {
+          // 上传过的字体只存在于 File 对象里；即使当前选了内置字体，也要把 File 恢复回来，
+          // 否则请求只带 font_option、不带 font_file，后端拿不到字体
+          const option = this.options.find(item => item.text === next.font);
+          if (!option) {
+            throw new WebMcpError('unknown_font', `无法应用字体：${next.font}。Unable to apply font.`);
+          }
+          this.fontFile = uploadedFile;
+          this.selectedFontFileName = next.font;
+          this.selectedOption = option.value;
+        } else if (!this.applyPresetFont(next.font)) {
+          throw new WebMcpError('unknown_font', `无法应用字体：${next.font}。Unable to apply font.`);
+        }
+        // 内置预设会在下次进入页面时重新套用自己的字体；工具换了别的字体就把预设标记清掉
+        const preset = this.selectedPreset ? this.builtinPresets[this.selectedPreset] : null;
+        if (this.selectedPreset && (!preset || preset.fontName !== next.font)) {
+          this.clearSelectedPreset();
+        }
+      }
+      Object.entries(fieldMap).forEach(([name, field]) => {
+        if (next[name] !== undefined) {
+          this[field] = next[name];
+        }
+      });
+    },
+    // 校验应用后的最终页面设置：既用工具参数（next），也用于冷却期间用户手改后的当前状态
+    validateEffectivePageSettings(next = {}) {
+      const width = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
+      const height = next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
+      const fontSize = next.font_size ?? Number(this.fontSize);
+      const lineSpacing = next.line_spacing ?? Number(this.lineSpacing);
+      const marginTop = next.margin_top ?? Number(normalizeMargin(this.marginTop));
+      const marginBottom = next.margin_bottom ?? Number(normalizeMargin(this.marginBottom));
+      const marginLeft = next.margin_left ?? Number(normalizeMargin(this.marginLeft));
+      const marginRight = next.margin_right ?? Number(normalizeMargin(this.marginRight));
+
+      if (width !== null && (!Number.isFinite(width) || width < 100 || width > 20000)) {
+        throw new WebMcpError('invalid_argument', 'width 必须在 100 到 20000 之间。width must be between 100 and 20000.');
+      }
+      if (height !== null && (!Number.isFinite(height) || height < 100 || height > 20000)) {
+        throw new WebMcpError('invalid_argument', 'height 必须在 100 到 20000 之间。height must be between 100 and 20000.');
+      }
+      if (!Number.isFinite(fontSize) || fontSize < 10 || fontSize > 400) {
+        throw new WebMcpError('invalid_argument', 'font_size 必须在 10 到 400 之间。font_size must be between 10 and 400.');
+      }
+      if (!Number.isFinite(lineSpacing) || lineSpacing < 10 || lineSpacing > 2000) {
+        throw new WebMcpError('invalid_argument', 'line_spacing 必须在 10 到 2000 之间。line_spacing must be between 10 and 2000.');
+      }
+      if ([marginTop, marginBottom, marginLeft, marginRight].some((value) => !Number.isFinite(value) || value < 0 || value > 5000)) {
+        throw new WebMcpError('invalid_argument', '边距必须在 0 到 5000 之间。Margins must be between 0 and 5000.');
+      }
+      if ((width === null) !== (height === null)) {
+        throw new WebMcpError('invalid_argument', 'width 和 height 必须同时提供或同时省略。Provide width and height together.');
+      }
+      if (fontSize > lineSpacing) {
+        throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
+      }
+      if (width !== null && height !== null && marginTop + lineSpacing + marginBottom > height) {
+        throw new WebMcpError('invalid_argument', '上边距 + 行距 + 下边距不能大于页面高度。Top margin + line spacing + bottom margin must not exceed height.');
+      }
+    },
+    setTextFromTool(text) {
+      this.text = text;
+      const input = this.$refs.textInputComp;
+      if (input && typeof input.replaceText === 'function') {
+        input.replaceText(text);
+      } else {
+        // 输入框还没挂载时，至少让 localStorage 与 HomeView 的 text 保持一致
+        localStorage.setItem('text', JSON.stringify(text));
+      }
+    },
+    async waitForGenerateCooldown(signal) {
+      const remaining = this.generateCooldown - (Date.now() - this.lastGenerateTime);
+      if (remaining <= 0) return;
+      await waitWithSignal(remaining, signal);
+    },
+    webMcpErrorFrom(error) {
+      if (error instanceof WebMcpError) return error;
+      if (error && error.code === 'ERR_CANCELED') {
+        return new WebMcpError('cancelled', '生成已取消。Cancelled.');
+      }
+      const response = error && error.response;
+      if (response && response.status === 503 && response.data && response.data.status === 'queue_full') {
+        return new WebMcpError('queue_full', '服务器队列已满，请稍后重试。Server queue is full; retry later.');
+      }
+      if (response) {
+        return new WebMcpError('backend_error', `生成失败（HTTP ${response.status}）。Generation failed with HTTP ${response.status}.`);
+      }
+      // 不要把任务里的 error.message 原样交给代理：可能含本地路径/端口等内部细节。
+      // 页面自己的 i18n 提示负责告知用户，详细信息留在日志与后端。
+      return new WebMcpError('backend_error', '生成失败。Generation failed.');
+    },
+    ensureWithinPageLimit(text) {
+      if (!this.isProductionSite()) return;
+      const estimatedPages = this.estimatePageCount(text);
+      if (!Number.isFinite(estimatedPages) || exceedsPageLimit(estimatedPages)) {
+        const detail = Number.isFinite(estimatedPages)
+          ? `预计 ${estimatedPages} 页`
+          : '当前页面尺寸放不下文字';
+        throw new WebMcpError('page_limit_exceeded', `${detail}，超过本站单次 ${MAX_PAGES} 页上限，请分段生成。Estimated pages exceed the ${MAX_PAGES}-page limit.`);
+      }
+    },
+    async webMcpGenerate(input = {}, callerSignal) {
+      if (this.isGenerating || this.webMcpBusy) {
+        throw new WebMcpError('busy', '已有生成任务在进行中，请稍后再试。A generation is already running.');
+      }
+      const signal = combineAbortSignals(
+        callerSignal,
+        this.webMcpExecutionController && this.webMcpExecutionController.signal
+      );
+      throwIfAborted(signal);
+
+      // 先占住所有权再等待字体；否则两个并发调用会同时越过上面的 busy 检查
+      this.webMcpBusy = true;
+      let generationStarted = false;
+      try {
+        await this.ensureFontsReady(signal);
+        throwIfAborted(signal);
+        this.applyToolSettingsToState(input);
+        await this.ensureBackgroundSizeReady(signal);
+        throwIfAborted(signal);
+
+        const text = typeof input.text === 'string' ? input.text : '';
+        if (!text.trim()) {
+          throw new WebMcpError('empty_text', 'text 不能为空。text must not be empty.');
+        }
+        if (text.length > 10000) {
+          throw new WebMcpError('text_too_long', 'text 超过 10000 字符上限，请分段生成。text exceeds the 10000 character limit; split it.');
+        }
+        if ((!this.width || !this.height) && !this.backgroundImage) {
+          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
+        }
+
+        this.setTextFromTool(text);
+        this.ensureWithinPageLimit(text);
+        throwIfAborted(signal);
+
+        await this.waitForGenerateCooldown(signal);
+        await this.validateToolSettingsBeforeSubmit(input, signal);
+        this.setTextFromTool(text);
+        if ((!this.width || !this.height) && !this.backgroundImage) {
+          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
+        }
+        this.ensureWithinPageLimit(text);
+        throwIfAborted(signal);
+
+        this.isGenerating = true;
+        generationStarted = true;
+        this.lastGenerateTime = Date.now();
+        this.startCooldownTimer();
+        this.preview = true;
+        this.message = '';
+        this.errorMessage = '';
+        this.uploadMessage = this.$t('message.webMcpGenerating');
+
+        try {
+          // 取提交那一刻的快照：生成期间用户可能再改设置，返回值要对应实际提交的任务
+          const submittedFont = this.getSelectedFontName();
+          const submittedSettings = this.collectToolSettings();
+          const formData = this.buildGenerationFormData({
+            preview: true,
+            pdfSave: false,
+            allowFullPreview: false,
+          });
+          const taskCreateResponse = await this.$http.post('/api/generate_handwriting', formData, {
+            headers: {
+              'Content-Type': 'multipart/form-data',
+            },
+            withCredentials: true,
+            signal,
+          });
+          const taskId = taskCreateResponse.data?.task_id;
+          if (!taskId) {
+            throw new WebMcpError('backend_error', '未获取到任务 ID。The server did not return a task id.');
+          }
+          this.uploadMessage = this.$t('message.webMcpTaskSubmitted', { taskId });
+
+          try {
+            await this.waitForTaskViaWebSocket(taskId, 5 * 60 * 1000, signal);
+          } catch (wsError) {
+            if (wsError instanceof WebMcpError && wsError.code === 'cancelled') throw wsError;
+            console.warn('WebSocket不可用，降级为轮询模式', wsError);
+            await this.pollGenerationTask(taskId, 5 * 60 * 1000, 1500, signal);
+          }
+
+          const resultResponse = await this.$http.get(
+            `/api/generate_handwriting/task/${taskId}/result`,
+            {
+              responseType: 'blob',
+              withCredentials: true,
+              signal,
+            }
+          );
+          this.handleGenerationResultResponse(resultResponse);
+          this.message = this.$t('message.webMcpPreviewLoaded');
+          return {
+            taskId,
+            blob: resultResponse.data,
+            font: submittedFont,
+            settings: submittedSettings,
+          };
+        } finally {
+          this.isGenerating = false;
+        }
+      } catch (error) {
+        if (!(error instanceof WebMcpError)) {
+          // 完整细节只留在日志；返回给代理的是固定文案
+          console.warn('[WebMCP] 生成失败:', error);
+        }
+        const toolError = this.webMcpErrorFrom(error);
+        this.uploadMessage = '';
+        if (generationStarted && toolError.code !== 'cancelled') {
+          this.errorMessage = this.$t('message.webMcpFailed');
+        }
+        throw toolError;
+      } finally {
+        this.webMcpBusy = false;
+      }
+    },
+
   },
 
   mounted() {
+    // 视图自己的取消信号：离开首页时中断仍在等待的 WebMCP 执行
+    this.webMcpExecutionController = new AbortController();
+    // WebMCP 只在支持的浏览器里生效，不支持时返回 null，页面行为不变
+    this.registerWebMcpTools();
+
     // 还原出来的栏宽是按当初那个窗口算的，进页面时先按当前窗口收一次
     this.clampWorkspaceColumns();
     window.addEventListener('resize', this.clampWorkspaceColumns);
@@ -2256,6 +2726,15 @@ export default {
   beforeUnmount() {
     window.removeEventListener('handwriting-text-loaded', this.onTextLoaded);
     window.removeEventListener('resize', this.clampWorkspaceColumns);
+
+    if (this.webMcpExecutionController) {
+      this.webMcpExecutionController.abort();
+      this.webMcpExecutionController = null;
+    }
+    if (this.webMcpRegistration) {
+      this.webMcpRegistration.dispose();
+      this.webMcpRegistration = null;
+    }
 
     if (this.cooldownTimer) {
       clearInterval(this.cooldownTimer);

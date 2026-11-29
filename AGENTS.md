@@ -26,6 +26,7 @@ handwriting-web/
 ├── frontend/                 # Vue 3 SPA (Vue CLI)
 │   ├── src/
 │   │   ├── main.js           # 入口: Vue + Bootstrap + Sentry + GA + Clarity
+│   │   ├── webmcp.js         # WebMCP: 把站点能力注册成浏览器内 AI 代理工具
 │   │   ├── App.vue           # 根组件: 启动动画 + PWA + SEO meta
 │   │   ├── i18n.js           # 中/英文翻译
 │   │   ├── router/index.js   # 6 个路由
@@ -234,6 +235,38 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
 - **别把依赖钉成没有 macOS wheel 的版本**：后端依赖要能在 arm64 macOS 上直接装 wheel
   （`Pillow` / `PyMuPDF` 这类钉了版本的尤其要看）。钉死了没有对应 wheel 的版本，
   pip 会去本地编译，macOS 构建就会莫名其妙地慢或挂。
+
+## WebMCP（浏览器内 AI 代理接口）
+
+首页会把站点能力注册成 WebMCP 工具，浏览器里的 AI 代理（例如 Chrome 的 agentic browsing）
+可以直接发现并调用，不需要后端再起一个 MCP 服务。实现集中在 `frontend/src/webmcp.js`，
+`HomeView.vue` 在 `mounted()` 注入宿主方法、`beforeUnmount()` 里注销。
+
+- API 来源：通过官方 `@w3c/webmcp-polyfill` 的 `installWebMCP()` 安装/复用
+  `document.modelContext`（原生实现已存在时不覆盖，包括部分实现）；不要在业务代码里自己
+  写 navigator 回退或 `provideContext`。低于 polyfill 基线（Chrome 126 / Firefox 126 /
+  Safari 18）的浏览器保持 `undefined`，注册函数返回 `null`，页面行为不变。
+- 注册生命周期：`createHandwritingWebMcpRegistration()` 同步返回 `{ ready, dispose }`，
+  `mounted()` 创建、`beforeUnmount()` 调用 `dispose()`。这样即使用户在 `registerTool()` 还没
+  完成时离开首页，也能停掉后续注册并注销已注册的工具。
+- 工具：`handwriting_list_fonts` / `handwriting_get_settings` /
+  `handwriting_set_settings` / `handwriting_generate`。`generate` 复用页面现有的提交 →
+  WebSocket/轮询 → 取结果链路，只返回第一页的 Data URL（默认缩到 800px 宽）；完整多页和 PDF
+  仍由用户点页面按钮。参数名与页面状态用 snake_case 对应，校验集中在
+  `applyToolSettingsToState()`。
+- **失败必须作为正常返回值** `{ status: "error", error_code, message }` 返回。规范只把
+  `OperationError` 这个名字传回给代理以隐藏实现细节，直接抛异常的话代理读不到失败原因。
+  错误信息用固定文案，不要把后端任务里的 `error_message` 原样转给代理（可能含内部路径/端口）。
+- 浏览器支持：Chrome 149 / Edge 150 起 origin trial；本地调试要在
+  `chrome://flags/#enable-webmcp-testing` 打开 flag，生产站给域名申请 token 后用户无需开
+  flag。构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`（`public/index.html` 会把它注入成
+  `origin-trial` meta；没设置就不输出）。polyfill 让没有原生 API 的现代浏览器也能通过
+  `document.modelContext` 被页面内代理/测试工具发现；原生 agentic browser 是否发现仍取决于
+  它自己的 WebMCP 支持。
+- 版本差异：Chrome 153 起原生 `execute` 才会收到 `{ signal }`，更早版本调用方的取消无法中断
+  工具内部的冷却 / HTTP / 任务等待；polyfill 的 `executeTool` 支持取消。
+  `e2e/tests/webmcp.spec.js` 直接使用应用安装的 polyfill，不再注入假 mock；改工具 schema 时
+  同步改这个测试。
 
 ## 编码约定
 
