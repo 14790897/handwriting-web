@@ -242,10 +242,10 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
 可以直接发现并调用，不需要后端再起一个 MCP 服务。实现集中在 `frontend/src/webmcp.js`，
 `HomeView.vue` 在 `mounted()` 注入宿主方法、`beforeUnmount()` 里注销。
 
-- 入口：优先 `document.modelContext`，回退 `navigator.modelContext`。规范在 2026-05 前后把
-  入口从 navigator 迁到了 document，并移除了 `provideContext` / `unregisterTool`，别只写一个。
-  旧版 `navigator.modelContext` 用 `unregisterTool(name)` 注销，且可能忽略注册时传的 signal；
-  `webmcp.js` 的清理函数两种路径都走。
+- API 来源：通过官方 `@w3c/webmcp-polyfill` 的 `installWebMCP()` 安装/复用
+  `document.modelContext`（原生实现已存在时不覆盖，包括部分实现）；不要在业务代码里自己
+  写 navigator 回退或 `provideContext`。低于 polyfill 基线（Chrome 126 / Firefox 126 /
+  Safari 18）的浏览器保持 `undefined`，注册函数返回 `null`，页面行为不变。
 - 注册生命周期：`createHandwritingWebMcpRegistration()` 同步返回 `{ ready, dispose }`，
   `mounted()` 创建、`beforeUnmount()` 调用 `dispose()`。这样即使用户在 `registerTool()` 还没
   完成时离开首页，也能停掉后续注册并注销已注册的工具。
@@ -257,14 +257,16 @@ Release 上只剩 Windows 的两个 exe。脚本按**单个文件**退避重试�
 - **失败必须作为正常返回值** `{ status: "error", error_code, message }` 返回。规范只把
   `OperationError` 这个名字传回给代理以隐藏实现细节，直接抛异常的话代理读不到失败原因。
   错误信息用固定文案，不要把后端任务里的 `error_message` 原样转给代理（可能含内部路径/端口）。
-- 不支持 WebMCP 的浏览器里注册函数返回 `null`，页面行为完全不变。Chrome 149 起进入
-  origin trial：本地调试要在 `chrome://flags/#enable-webmcp-testing` 打开 flag；生产站给
-  域名申请 token 后，用户无需开 flag。构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`
-  （`public/index.html` 会把它注入成 `origin-trial` meta；没设置就不输出）。
-- 版本差异：Chrome 153 起 `execute` 才会收到 `{ signal }`，更早版本调用方的取消无法中断
-  工具内部的冷却 / HTTP / 任务等待；`signal` 在代码里始终保持可选。
-  `e2e/tests/webmcp.spec.js` 在页面加载前注入一个假的 `document.modelContext`，所以
-  Playwright 自带的 Chromium 也能覆盖注册、参数校验和真实生成。改工具 schema 时同步改这个测试。
+- 浏览器支持：Chrome 149 / Edge 150 起 origin trial；本地调试要在
+  `chrome://flags/#enable-webmcp-testing` 打开 flag，生产站给域名申请 token 后用户无需开
+  flag。构建时设置 `VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN`（`public/index.html` 会把它注入成
+  `origin-trial` meta；没设置就不输出）。polyfill 让没有原生 API 的现代浏览器也能通过
+  `document.modelContext` 被页面内代理/测试工具发现；原生 agentic browser 是否发现仍取决于
+  它自己的 WebMCP 支持。
+- 版本差异：Chrome 153 起原生 `execute` 才会收到 `{ signal }`，更早版本调用方的取消无法中断
+  工具内部的冷却 / HTTP / 任务等待；polyfill 的 `executeTool` 支持取消。
+  `e2e/tests/webmcp.spec.js` 直接使用应用安装的 polyfill，不再注入假 mock；改工具 schema 时
+  同步改这个测试。
 
 ## 编码约定
 

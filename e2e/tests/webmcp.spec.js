@@ -10,34 +10,28 @@ const SAMPLE_FONT = path.join(__dirname, "..", "..", "backend", "font_assets", "
 // 这组用例只调页面内工具，容易踩到；关掉 trace，失败时仍有截图和 error-context。
 test.use({ trace: "off" });
 
-// Playwright 自带的 Chromium 还没有 WebMCP，这里在页面加载前注入一个最小实现，
-// 只保留 registerTool。这样能验证真实前端在“浏览器支持 WebMCP”时的注册与调用路径。
-async function mockWebMcp(page) {
-  await page.addInitScript(() => {
-    window.__webmcpTools = [];
-    Object.defineProperty(document, "modelContext", {
-      configurable: true,
-      value: {
-        registerTool: async (tool) => {
-          window.__webmcpTools.push(tool);
-        },
-      },
-    });
-  });
-}
-
+// 应用通过官方 @w3c/webmcp-polyfill 安装 document.modelContext；
+// E2E 直接使用这个真实安装结果，不再注入 mock。
 async function waitForTools(page) {
-  await page.waitForFunction(
-    () => Array.isArray(window.__webmcpTools) && window.__webmcpTools.length === 4
-  );
+  await expect
+    .poll(() =>
+      page.evaluate(async () => {
+        if (!document.modelContext || typeof document.modelContext.getTools !== "function") {
+          return 0;
+        }
+        return (await document.modelContext.getTools()).length;
+      })
+    )
+    .toBe(4);
 }
 
 function callTool(page, name, input) {
   return page.evaluate(
     async ({ toolName, args }) => {
-      const tool = window.__webmcpTools.find((item) => item.name === toolName);
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === toolName);
       if (!tool) throw new Error(`tool not found: ${toolName}`);
-      return tool.execute(args, { signal: new AbortController().signal });
+      return JSON.parse(await document.modelContext.executeTool(tool, args));
     },
     { toolName: name, args: input }
   );
@@ -45,23 +39,27 @@ function callTool(page, name, input) {
 
 // 先发起一次会被取消的生成，用来建立 3 秒冷却；后续调用可以稳定地落在冷却窗口里
 async function establishCooldown(page) {
-  await page.evaluate(() => {
-    const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+  await page.evaluate(async () => {
+    const tools = await document.modelContext.getTools();
+    const tool = tools.find((item) => item.name === "handwriting_generate");
     window.__firstAbort = new AbortController();
-    window.__firstPromise = tool.execute(
-      {
-        text: "第一次",
-        width: 400,
-        height: 300,
-        font_size: 40,
-        line_spacing: 60,
-        margin_top: 20,
-        margin_bottom: 20,
-        margin_left: 20,
-        margin_right: 20,
-      },
-      { signal: window.__firstAbort.signal }
-    );
+    window.__firstPromise = document.modelContext
+      .executeTool(
+        tool,
+        {
+          text: "第一次",
+          width: 400,
+          height: 300,
+          font_size: 40,
+          line_spacing: 60,
+          margin_top: 20,
+          margin_bottom: 20,
+          margin_left: 20,
+          margin_right: 20,
+        },
+        { signal: window.__firstAbort.signal }
+      )
+      .catch(() => null);
   });
   await expect(page.getByTestId("message-upload")).toBeVisible();
   await page.evaluate(() => window.__firstAbort.abort());
@@ -69,15 +67,14 @@ async function establishCooldown(page) {
 }
 
 test.describe("WebMCP 工具", () => {
-  test.beforeEach(async ({ page }) => {
-    await mockWebMcp(page);
-  });
 
   test("注册四个工具，并能读取字体与设置", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
 
-    const names = await page.evaluate(() => window.__webmcpTools.map((tool) => tool.name));
+    const names = await page.evaluate(async () =>
+      (await document.modelContext.getTools()).map((tool) => tool.name)
+    );
     expect(names.sort()).toEqual([
       "handwriting_generate",
       "handwriting_get_settings",
@@ -230,14 +227,24 @@ test.describe("WebMCP 工具", () => {
     });
 
     const result = await page.evaluate(async () => {
-      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === "handwriting_generate");
       const controller = new AbortController();
       controller.abort();
-      return tool.execute({ text: "取消测试" }, { signal: controller.signal });
+      try {
+        await document.modelContext.executeTool(
+          tool,
+          { text: "取消测试" },
+          { signal: controller.signal }
+        );
+        return { rejected: false };
+      } catch (error) {
+        return { rejected: true, name: error.name };
+      }
     });
 
-    expect(result.status).toBe("error");
-    expect(result.error_code).toBe("cancelled");
+    expect(result.rejected).toBe(true);
+    expect(result.name).toBe("AbortError");
     expect(requested).toBe(false);
     await expect(page.getByTestId("message-upload")).toHaveCount(0);
   });
@@ -255,10 +262,12 @@ test.describe("WebMCP 工具", () => {
       await route.abort().catch(() => {});
     });
 
-    await page.evaluate(() => {
-      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
+    await page.evaluate(async () => {
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === "handwriting_generate");
       window.__abort = new AbortController();
-      window.__generatePromise = tool.execute(
+      window.__executePromise = document.modelContext.executeTool(
+        tool,
         {
           text: "取消测试",
           width: 400,
@@ -278,11 +287,18 @@ test.describe("WebMCP 工具", () => {
       await expect(page.getByTestId("message-upload")).toBeVisible();
       await expect(page.getByTestId("app-toast")).toBeVisible();
 
-      await page.evaluate(() => window.__abort.abort());
-      const result = await page.evaluate(() => window.__generatePromise);
+      const outcome = await page.evaluate(async () => {
+        window.__abort.abort();
+        try {
+          await window.__executePromise;
+          return { rejected: false };
+        } catch (error) {
+          return { rejected: true, name: error.name };
+        }
+      });
 
-      expect(result.status).toBe("error");
-      expect(result.error_code).toBe("cancelled");
+      expect(outcome.rejected).toBe(true);
+      expect(outcome.name).toBe("AbortError");
       await expect(page.getByTestId("message-upload")).toHaveCount(0);
       await expect(page.getByTestId("app-toast")).toHaveCount(0);
     } finally {
@@ -377,9 +393,12 @@ test.describe("WebMCP 工具", () => {
       return route.abort();
     });
 
-    await page.evaluate(() => {
-      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
-      window.__generatePromise = tool.execute({ text: "字" });
+    await page.evaluate(async () => {
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === "handwriting_generate");
+      window.__generatePromise = document.modelContext
+        .executeTool(tool, { text: "字" })
+        .then((raw) => JSON.parse(raw));
     });
 
     // 冷却期间换成第二张图；这张图的解码被挂住，提交前的等待才会真正发生
@@ -430,9 +449,12 @@ test.describe("WebMCP 工具", () => {
     await establishCooldown(page);
 
     // 第二次调用会等冷却；等待期间清空宽高，提交前必须重新校验
-    await page.evaluate(() => {
-      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
-      window.__secondPromise = tool.execute({ text: "第二次" });
+    await page.evaluate(async () => {
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === "handwriting_generate");
+      window.__secondPromise = document.modelContext
+        .executeTool(tool, { text: "第二次" })
+        .then((raw) => JSON.parse(raw));
     });
     await page.getByTestId("clear-dimensions-btn").click();
     const result = await page.evaluate(() => window.__secondPromise);
@@ -446,9 +468,12 @@ test.describe("WebMCP 工具", () => {
     await waitForTools(page);
     await establishCooldown(page);
 
-    await page.evaluate(() => {
-      const tool = window.__webmcpTools.find((item) => item.name === "handwriting_generate");
-      window.__secondPromise = tool.execute({ text: "第二次" });
+    await page.evaluate(async () => {
+      const tools = await document.modelContext.getTools();
+      const tool = tools.find((item) => item.name === "handwriting_generate");
+      window.__secondPromise = document.modelContext
+        .executeTool(tool, { text: "第二次" })
+        .then((raw) => JSON.parse(raw));
     });
     await page.getByTestId("width-input").fill("-1");
     const result = await page.evaluate(() => window.__secondPromise);
@@ -498,22 +523,3 @@ test.describe("WebMCP 工具", () => {
   });
 });
 
-test.describe("WebMCP 旧入口回退", () => {
-  test("只有 navigator.modelContext 时也能注册工具", async ({ page }) => {
-    await page.addInitScript(() => {
-      window.__webmcpTools = [];
-      Object.defineProperty(navigator, "modelContext", {
-        configurable: true,
-        value: {
-          registerTool: async (tool) => {
-            window.__webmcpTools.push(tool);
-          },
-        },
-      });
-    });
-
-    await openHome(page);
-    await waitForTools(page);
-    expect(await page.evaluate(() => window.__webmcpTools.length)).toBe(4);
-  });
-});
