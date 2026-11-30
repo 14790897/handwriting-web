@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { test, expect, openHome } = require("./fixtures");
+const { test, expect, openHome, setNumber } = require("./fixtures");
 
 const SAMPLE_PAGE = path.join(__dirname, "..", "fixtures", "sample-page.png");
 const SAMPLE_FONT = path.join(__dirname, "..", "..", "backend", "font_assets", "云烟体.ttf");
@@ -464,6 +464,33 @@ test.describe("WebMCP 工具", () => {
     // establishCooldown 已经把页面设成字号 40 / 行距 60 / 边距 20：
     // 一行文字的高度 = 60 + 20 + 20，宽度用后端默认页宽
     expect(result.source_width).toBe(2481);
+    expect(result.source_height).toBe(100);
+  });
+
+  test("页面只填宽度时，工具仍可改设置并生成（高度按文字内容算）", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("height-input").fill("");
+    await setNumber(page, "width-input", 400);
+    await setNumber(page, "font-size-input", 40);
+    await setNumber(page, "line-spacing-input", 60);
+    await setNumber(page, "margin-top-input", 20);
+    await setNumber(page, "margin-bottom-input", 20);
+    await setNumber(page, "margin-left-input", 20);
+    await setNumber(page, "margin-right-input", 20);
+
+    // 宽高只填一项是合法状态，set_settings 不能因为“没成对”被拒
+    const updated = await callTool(page, "handwriting_set_settings", {
+      underlined: false,
+    });
+    expect(updated.status).toBe("success");
+    expect(updated.settings.width).toBe(400);
+    expect(updated.settings.height).toBeNull();
+
+    const result = await callTool(page, "handwriting_generate", { text: "自动裁切" });
+    expect(result.status).toBe("success");
+    expect(result.source_width).toBe(400);
+    // 一行字：行距 60 + 上下边距 20 + 20
     expect(result.source_height).toBe(100);
   });
 

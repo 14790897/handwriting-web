@@ -30,6 +30,9 @@ export function pageCapacity({
   marginRight,
 }) {
   // 宽高、字号、行距为 0 没有意义，沿用原来的缺省值；边距 0 有效，必须保留
+  // 2026-11-30：2481 / 3507 必须与 backend/app.py 的 AUTO_PAGE_DEFAULT_WIDTH /
+  // AUTO_PAGE_MAX_HEIGHT 保持一致 —— 宽高留空时后端按这对值自动裁切并分页，
+  // 页数估算与 10 页截断也按它们计算，改一处要同步改另一处。
   const pageWidth = parseInt(width, 10) || 2481;
   const pageHeight = parseInt(height, 10) || 3507;
   const fontSizeValue = parseInt(fontSize, 10) || 20;

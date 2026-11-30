@@ -490,6 +490,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # 宽度沿用前端默认页宽（A4 @300dpi 的比例）；高度 = 行数 × 行距 + 上下边距，
 # 超过 AUTO_PAGE_MAX_HEIGHT 就退回整页排版，由 handright 正常分页，
 # 避免长文本生成一张几万像素高的巨图。
+# 这两个值必须与 frontend/src/utils/pageLimit.mjs 里页数估算的缺省值保持一致。
 AUTO_PAGE_DEFAULT_WIDTH = 2481
 AUTO_PAGE_MAX_HEIGHT = 3507
 

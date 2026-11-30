@@ -1833,7 +1833,18 @@ export default {
         }
       });
 
-      if (this.height < this.marginTop + this.lineSpacing + this.marginBottom && this.isDimensionSpecified) {
+      // 2026-11-30 issue #115：高度留空表示按文字内容自动裁切，不能再把空串当 0
+      // 和边距比较（那会把“只填宽度”这种合法组合拦下来）；只有真的填了高度才校验。
+      // 边距/行距可能还是输入框里的字符串，显式转数字，避免字符串拼接。
+      const heightValue =
+        this.height === null || this.height === undefined || this.height === ''
+          ? null
+          : Number(this.height);
+      const minHeight =
+        Number(normalizeMargin(this.marginTop)) +
+        Number(this.lineSpacing) +
+        Number(normalizeMargin(this.marginBottom));
+      if (heightValue !== null && heightValue < minHeight) {
         this.errorMessage = '上边距、下边距和行间距之和不能大于高度';
         this.message = '';
         this.uploadMessage = '';
@@ -2535,9 +2546,8 @@ export default {
       if ([marginTop, marginBottom, marginLeft, marginRight].some((value) => !Number.isFinite(value) || value < 0 || value > 5000)) {
         throw new WebMcpError('invalid_argument', '边距必须在 0 到 5000 之间。Margins must be between 0 and 5000.');
       }
-      if ((width === null) !== (height === null)) {
-        throw new WebMcpError('invalid_argument', 'width 和 height 必须同时提供或同时省略。Provide width and height together.');
-      }
+      // 2026-11-30 issue #115：宽高允许只填一项（缺的由后端补默认宽度或按内容算高度），
+      // 也允许都留空（自动裁切）；范围校验只作用于真正给出的那一维。
       if (fontSize > lineSpacing) {
         throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
       }
@@ -2994,8 +3004,9 @@ export default {
   margin-bottom: 8px;
 }
 
-/* 宽高都留空时按文字内容自动裁切页面（issue #115），提示文字弱化显示 */
-.panel-settings .dimension-hint {
+/* 宽高都留空时按文字内容自动裁切页面（issue #115），提示文字弱化显示。
+   两套布局（新版三栏 / 旧版 legacy-root）共用这一条，别再收窄到 .panel-settings。 */
+.dimension-hint {
   margin: -2px 0 8px;
   color: #6c757d;
   font-size: 0.78rem;

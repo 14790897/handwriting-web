@@ -92,4 +92,21 @@ test.describe("手写生成主流程（真实后端渲染）", () => {
     // 一行字：行距 60 + 上下边距 20 + 20；宽度用后端默认页宽
     expect(size).toEqual({ width: 2481, height: 100 });
   });
+
+  test("只填宽度、高度留空时不再被前端拦截，高度按文字内容算", async ({ page }) => {
+    await openHome(page);
+    await useSmallCanvas(page, { fontSize: 50, lineSpacing: 60 });
+    // 清空高度、保留宽度：以前空串会被当成 0，撞上“边距和不能大于高度”的校验
+    await page.getByTestId("height-input").fill("");
+    await fillText(page, "自动裁切");
+
+    await page.getByTestId("preview-btn").click();
+
+    await expectPreviewImageLoaded(page);
+    const size = await page.getByTestId("preview-image").evaluate((el) => ({
+      width: el.naturalWidth,
+      height: el.naturalHeight,
+    }));
+    expect(size).toEqual({ width: 400, height: 100 });
+  });
 });
