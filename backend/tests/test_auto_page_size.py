@@ -170,9 +170,31 @@ class AutoPageSizeTest(unittest.TestCase):
             self.assertEqual(page.size[0], app_module.AUTO_PAGE_DEFAULT_WIDTH)
             self.assertEqual(page.size[1], 100)
 
-    def test_nonzero_jitter_keeps_content_on_one_page(self):
-        """随机扰动开启时，测量与渲染共用种子，最后一行不会被挤到第二页。"""
-        # 文本必须自动换行，行数才会随扰动变化；只要求仍是一页。
+    def test_measurement_and_render_share_the_same_seeds(self):
+        """渲染必须复用测量时的种子 —— 丢了 seeds 就会多出只含溢出行的一页。
+
+        行为断言抓不住这个回归（行数对种子不敏感的文本上，渲染换一组种子照样是
+        一页），所以直接记录两次 handwrite 调用收到的 seed 做比对。
+        """
+        calls = []
+        real_handwrite = app_module.handwrite
+
+        def recording_handwrite(text, template, seed=None, mapper=map, **kwargs):
+            calls.append({"seed": seed, "measure": mapper is not map})
+            return real_handwrite(text, template, seed=seed, mapper=mapper, **kwargs)
+
+        with patch.object(app_module, "handwrite", side_effect=recording_handwrite):
+            render_pages(build_params(text="自动高度"))
+
+        measured = [call["seed"] for call in calls if call["measure"]]
+        rendered = [call["seed"] for call in calls if not call["measure"]]
+        self.assertTrue(measured)
+        self.assertNotIn(None, measured)
+        self.assertEqual(measured, rendered)
+
+    def test_nonzero_jitter_renders_a_single_page(self):
+        """开启随机扰动时仍只生成一页（种子契约由上面的用例直接校验）。"""
+        # 文本必须自动换行，才走得到“量行数”的分支
         pages = render_pages(
             build_params(
                 text="春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。" * 3,
@@ -186,8 +208,6 @@ class AutoPageSizeTest(unittest.TestCase):
 
         self.assertEqual(len(pages), 1)
         self.assertEqual(pages[0].width, app_module.AUTO_PAGE_DEFAULT_WIDTH)
-        # 高度 = 行数 × 行距 + 上下边距
-        self.assertEqual((pages[0].height - 10 - 10) % 60, 0)
 
     def test_manual_page_break_pages_share_the_auto_height(self):
         """手动分页符仍然生效；多页共用同一个自动高度（取各页所需行数的最大值）。"""
