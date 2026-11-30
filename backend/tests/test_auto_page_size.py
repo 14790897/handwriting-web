@@ -77,6 +77,22 @@ class AutoPageSizeTest(unittest.TestCase):
         # 最后一条横线落在 height - bottom_margin 上，右侧远离文字，只可能是横线
         self.assertEqual(image.getpixel((2000, image.height - 10)), (0, 0, 0))
 
+    def test_auto_page_with_zero_bottom_margin_keeps_rule_inside_the_image(self):
+        """下边距为 0 时最后一条线会落在 height 上，要夹到最后一行像素（height-1）。"""
+        pages = render_pages(
+            build_params(
+                text="单行",
+                isUnderlined="true",
+                top_margin="10",
+                bottom_margin="0",
+            )
+        )
+
+        self.assertEqual(len(pages), 1)
+        image = pages[0]
+        self.assertEqual(image.size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 60 + 10))
+        self.assertEqual(image.getpixel((2000, image.height - 1)), (0, 0, 0))
+
     def test_invalid_dimension_values_do_not_break_background_image_path(self):
         """背景图路径不关心宽高：客户端传了非法宽高也不能让任务失败。"""
         background = io.BytesIO()

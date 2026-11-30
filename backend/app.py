@@ -541,8 +541,13 @@ def create_notebook_image(
         # 最后一行横线恰好落在 height - bottom_margin 上；严格小于会把它漏掉，
         # 单行页甚至一条横线都没有。只有自动裁切路径打开这个开关，显式尺寸行为不变。
         last_rule = height - bottom_margin
+        if include_last_rule:
+            # 下边距为 0 时最后一条线正好落在 height 上，最后一行像素是 height-1；
+            # 边界本身留在 height，绘制坐标再夹进图片内。
+            last_rule = min(last_rule, height)
         while y < last_rule or (include_last_rule and y == last_rule):
-            draw.line((left_margin, y, width - right_margin, y), fill="black")
+            rule_y = min(y, height - 1) if include_last_rule else y
+            draw.line((left_margin, rule_y, width - right_margin, rule_y), fill="black")
             y += line_spacing  # 每次循环，y坐标增加行间距
         # draw.line((left_margin, y, width - right_margin, y), fill="black")
     return image
