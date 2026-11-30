@@ -3,6 +3,7 @@ import base64
 import itertools
 import json
 import math
+import random
 import re
 import time
 from typing import Any, Optional, Union
@@ -969,21 +970,41 @@ def measure_text_line_counts(chunks, template, seeds):
 
     2026-11-30 issue #115：把页面高度设成刚好一行时，handright 每画一行就换页，
     数页数就是行数。mapper 直接返回页面、不渲染笔画，所以这一步只做排版，很便宜。
-    调用方必须把同一组 seeds 传给正式渲染 —— 排版受随机扰动影响，两次排版用不同
-    随机序列时行数可能差一行，最后一行会溢出到下一页。
-    涂改功能挑“错字”用的是 handright 内部的全局 random，不在 seed 控制范围内；
-    它只影响错字宽度，而中文常用字体里各字宽度基本一致，实际不会改变行数。
+    正式渲染除了传同一组 seeds，还要在每次 handwrite 前用同一个 seed 重置全局
+    random —— handright 挑“错字”用的是模块级全局 RNG，不受 seed 参数控制；
+    不重置的话两次排版选中的错字不同，英文/混合文本的字宽差异会让行数差一行，
+    最后一行就溢出到下一页。用完恢复原来的全局状态，不影响其它代码。
     """
     counts = []
-    for chunk, seed in zip(chunks, seeds):
-        pages = handwrite(
-            chunk,
-            template,
-            seed=seed,
-            mapper=lambda renderer, pages: pages,
-        )
-        counts.append(sum(1 for _ in pages))
+    saved_state = random.getstate()
+    try:
+        for chunk, seed in zip(chunks, seeds):
+            random.seed(seed)
+            pages = handwrite(
+                chunk,
+                template,
+                seed=seed,
+                mapper=lambda renderer, pages: pages,
+            )
+            counts.append(sum(1 for _ in pages))
+    finally:
+        random.setstate(saved_state)
     return counts
+
+
+def _render_pages_with_seeds(chunks, template, seeds):
+    """按页渲染，并在每页开始前用该页的 seed 重置全局 random。
+
+    重置全局 random 的原因见 measure_text_line_counts：测量与渲染必须连
+    “涂改选中的错字”都保持一致，否则行数可能差一行。
+    """
+    saved_state = random.getstate()
+    try:
+        for chunk, seed in zip(chunks, seeds):
+            random.seed(seed)
+            yield from handwrite(chunk, template, seed=seed)
+    finally:
+        random.setstate(saved_state)
 
 
 def handwrite_with_page_breaks(text, template, seeds=None):
@@ -998,9 +1019,7 @@ def handwrite_with_page_breaks(text, template, seeds=None):
         return itertools.chain.from_iterable(
             handwrite(chunk, template) for chunk in chunks
         )
-    return itertools.chain.from_iterable(
-        handwrite(chunk, template, seed=seed) for chunk, seed in zip(chunks, seeds)
-    )
+    return _render_pages_with_seeds(chunks, template, seeds)
 
 
 def handle_exceptions(f):
@@ -1152,6 +1171,13 @@ async def generate_handwriting_impl(
                 "message": "The text is too long to process. If you want to use this service, please build your own application.",
             },
             status_code=500,
+        )
+    # 2026-11-30 issue #115：空文本以前会在各条路径下渲染出 0 页，任务却是
+    # completed、返回 200 + 空 ZIP；自动裁切上线后更容易撞到。统一改成明确的 400。
+    if not data["text"].strip():
+        return JSONResponse(
+            {"status": "fail", "message": "Text is required"},
+            status_code=400,
         )
     # 透明背景导出：只保留笔画，不要纸张和背景图。PDF 没有 alpha 通道，
     # 这条路径忽略该开关，仍然按原来的白纸输出。

@@ -192,6 +192,54 @@ class AutoPageSizeTest(unittest.TestCase):
         self.assertNotIn(None, measured)
         self.assertEqual(measured, rendered)
 
+    def test_measurement_and_render_pick_the_same_strikethrough_chars(self):
+        """涂改挑的错字来自全局 RNG：两遍排版必须选中同一串错字，否则行数可能差一行。"""
+        phase = {"current": None}
+        picks = {"measure": [], "render": []}
+        real_handwrite = app_module.handwrite
+        real_randint = app_module.random.randint
+
+        def handwrite_wrapper(*args, **kwargs):
+            phase["current"] = "measure" if kwargs.get("mapper") is not None else "render"
+            return real_handwrite(*args, **kwargs)
+
+        def randint_wrapper(a, b):
+            value = real_randint(a, b)
+            if phase["current"]:
+                picks[phase["current"]].append(value)
+            return value
+
+        params = build_params(
+            text=("The quick brown fox jumps over the lazy dog " * 12)[:400],
+            font_size="40",
+            line_spacing="60",
+            strikethrough_probability="0.05",
+        )
+        with patch.object(
+            app_module, "handwrite", side_effect=handwrite_wrapper
+        ), patch.object(app_module.random, "randint", side_effect=randint_wrapper):
+            pages = render_pages(params)
+
+        self.assertEqual(len(pages), 1)
+        self.assertTrue(picks["measure"])
+        self.assertEqual(picks["measure"], picks["render"])
+
+    def test_empty_text_returns_400(self):
+        """空文本以前返回 200 + 空 ZIP，现在要明确报错而不是静默成功。"""
+        with patch("app.psutil.cpu_percent", return_value=0):
+            response = asyncio.run(
+                generate_handwriting_impl(
+                    "http://localhost/",
+                    build_params(text="   "),
+                    background_image=None,
+                    font_file=FONT_PATH.read_bytes(),
+                )
+            )
+
+        self.assertEqual(response.status_code, 400)
+        payload = json.loads(response.body)
+        self.assertEqual(payload["status"], "fail")
+
     def test_nonzero_jitter_renders_a_single_page(self):
         """开启随机扰动时仍只生成一页（种子契约由上面的用例直接校验）。"""
         # 文本必须自动换行，才走得到“量行数”的分支
