@@ -107,6 +107,13 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <small
+          v-if="isAutoHeightMode"
+          class="form-text text-muted auto-height-hint"
+          data-testid="auto-height-hint"
+        >
+          {{ $t('message.autoHeightHint') }}
+        </small>
 
         <div class="check-container">
           <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2" v-model="isUnderlined">
@@ -399,6 +406,13 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <small
+          v-if="isAutoHeightMode"
+          class="form-text text-muted auto-height-hint"
+          data-testid="auto-height-hint"
+        >
+          {{ $t('message.autoHeightHint') }}
+        </small>
 
         <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2"
           v-model="isUnderlined">
@@ -888,6 +902,12 @@ export default {
     isBackgroundImageSpecified() {
       // 当有背景图片时，返回 true，这会禁用宽度和高度输入框
       return !!this.backgroundImage;
+    },
+    isAutoHeightMode() {
+      return (
+        !this.isBackgroundImageSpecified &&
+        (this.height === '' || this.height === null || this.height === undefined)
+      );
     },
 
     // 拖动过的栏宽以 CSS 变量喂给 .workspace 的 grid-template-columns；

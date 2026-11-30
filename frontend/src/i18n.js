@@ -31,6 +31,8 @@ const messages = {
       login_required: "You need to login first.",
       width: "Width",
       height: "Height",
+      autoHeightHint:
+        "Without a background image or page height, output height fits the text; a blank width defaults to 2481 px.",
       fontSize: "Font Size",
       lineSpacing: "Line Spacing",
       topMargin: "Top Margin",
@@ -152,6 +154,8 @@ const messages = {
       login_required: "请先登录。",
       width: "宽度",
       height: "高度",
+      autoHeightHint:
+        "未上传背景图且高度留空时，图片高度按文字裁切；宽度留空则默认为 2481 px。",
       fontSize: "字体大小",
       lineSpacing: "行间距",
       topMargin: "上边距",
