@@ -896,9 +896,9 @@ export default {
   },
   computed: {
     isDimensionSpecified() {
-      // 非零宽高才算已指定尺寸；高度为 0 与留空相同
-      const hasHeight = this.height !== '' && this.height !== null && this.height !== undefined && Number(this.height) !== 0;
-      return !!(this.width || hasHeight);
+      // 非零宽高才算已指定尺寸；宽高为 0 都与留空相同
+      const hasDimension = value => value !== '' && value !== null && value !== undefined && Number(value) !== 0;
+      return hasDimension(this.width) || hasDimension(this.height);
     },
     isBackgroundImageSpecified() {
       // 当有背景图片时，返回 true，这会禁用宽度和高度输入框
@@ -1718,7 +1718,7 @@ export default {
       formData.append("font_size", this.fontSize);
       formData.append("line_spacing", this.lineSpacing);
       formData.append("fill", this.fill);
-      if (this.width) {
+      if (this.width && Number(this.width) !== 0) {
         formData.append("width", this.width);
       }
       if (this.height && Number(this.height) !== 0) {
@@ -2403,7 +2403,7 @@ export default {
         font: this.getSelectedFontName(),
         font_size: Number(this.fontSize),
         line_spacing: Number(this.lineSpacing),
-        width: this.width === null || this.width === '' ? null : Number(this.width),
+        width: this.width === null || this.width === '' || Number(this.width) === 0 ? null : Number(this.width),
         height: this.height === null || this.height === '' || Number(this.height) === 0 ? null : Number(this.height),
         margin_top: Number(normalizeMargin(this.marginTop)),
         margin_bottom: Number(normalizeMargin(this.marginBottom)),
@@ -2450,12 +2450,15 @@ export default {
       const heightIsZero =
         input.height === 0 ||
         (typeof input.height === 'string' && input.height.trim() !== '' && Number(input.height) === 0);
+      const widthIsZero =
+        input.width === 0 ||
+        (typeof input.width === 'string' && input.width.trim() !== '' && Number(input.width) === 0);
       if (input.auto_height === true && input.height !== undefined && input.height !== null && !heightIsZero) {
         throw new WebMcpError('invalid_argument', 'auto_height 不能与 height 同时设置。auto_height cannot be combined with height.');
       }
       // 背景图与显式宽高是互斥的两条路径：UI 会禁用宽高输入，工具也不能绕过去，
       // 否则请求会同时带背景图和宽高，后端按宽高新建页面、把用户选的背景图丢掉
-      if (this.backgroundImage && (input.width !== undefined || (input.height !== undefined && input.height !== null && !heightIsZero) || input.auto_height === true)) {
+      if (this.backgroundImage && ((input.width !== undefined && input.width !== null && !widthIsZero) || (input.height !== undefined && input.height !== null && !heightIsZero) || input.auto_height === true)) {
         throw new WebMcpError('background_image_active', '当前已选择背景图，不能设置页面尺寸或自动高度；请先移除背景图。A background image is active; remove page dimensions or auto_height first.');
       }
       const fieldMap = {
@@ -2496,6 +2499,10 @@ export default {
         const value = input[name];
         if (value === undefined || value === null) return;
         const parsed = Number(value);
+        if (name === 'width' && widthIsZero) {
+          next.width = null;
+          return;
+        }
         if (name === 'height' && heightIsZero) return;
         if (!Number.isFinite(parsed)) {
           throw new WebMcpError('invalid_argument', `${name} 必须是数字。${name} must be a number.`);
@@ -2549,7 +2556,8 @@ export default {
     },
     // 校验应用后的最终页面设置：既用工具参数（next），也用于冷却期间用户手改后的当前状态
     validateEffectivePageSettings(next = {}) {
-      const width = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
+      const configuredWidth = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
+      const width = configuredWidth === 0 ? null : configuredWidth;
       const configuredHeight = next.auto_height ? null : next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
       const height = configuredHeight === 0 ? null : configuredHeight;
       const fontSize = next.font_size ?? Number(this.fontSize);
