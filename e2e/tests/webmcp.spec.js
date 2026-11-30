@@ -153,6 +153,26 @@ test.describe("WebMCP 工具", () => {
       .toBeGreaterThan(0);
   });
 
+  test("auto_height 显式清除默认页面高度并裁切预览", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+
+    const result = await callTool(page, "handwriting_generate", {
+      text: "WebMCP 自动高度",
+      auto_height: true,
+      font_size: 40,
+      line_spacing: 60,
+      margin_top: 20,
+      margin_bottom: 20,
+    });
+
+    expect(result.status).toBe("success");
+    expect(result.source_width).toBe(2481);
+    expect(result.source_height).toBeLessThan(3507);
+    await expect(page.getByTestId("height-input")).toHaveValue("");
+    await expect(page.getByTestId("preview-image")).toHaveAttribute("src", /^(blob:|data:image\/png)/);
+  });
+
   test("超过 image_max_width 时等比缩小并改用 JPEG", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
@@ -358,6 +378,8 @@ test.describe("WebMCP 工具", () => {
     expect(result.status).toBe("success");
     expect(result.settings.background_image.width).toBeGreaterThan(0);
     expect(result.settings.background_image.height).toBeGreaterThan(0);
+    expect(result.source_width).toBe(result.settings.background_image.width);
+    expect(result.source_height).toBe(result.settings.background_image.height);
   });
 
   test("背景图解码等待期间改坏字号/行距，提交前会被拦截", async ({ page }) => {
@@ -443,12 +465,12 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("background_image_unreadable");
   });
 
-  test("冷却期间清空页面尺寸会在提交前被拦截", async ({ page }) => {
+  test("冷却期间清空页面尺寸后按文字内容自动生成", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
     await establishCooldown(page);
 
-    // 第二次调用会等冷却；等待期间清空宽高，提交前必须重新校验
+    // 第二次调用会等冷却；等待期间清空宽高，提交时应走自动高度路径。
     await page.evaluate(async () => {
       const tools = await document.modelContext.getTools();
       const tool = tools.find((item) => item.name === "handwriting_generate");
@@ -459,8 +481,9 @@ test.describe("WebMCP 工具", () => {
     await page.getByTestId("clear-dimensions-btn").click();
     const result = await page.evaluate(() => window.__secondPromise);
 
-    expect(result.status).toBe("error");
-    expect(result.error_code).toBe("missing_page_size");
+    expect(result.status).toBe("success");
+    expect(result.source_width).toBe(2481);
+    expect(result.source_height).toBeLessThan(3507);
   });
 
   test("冷却期间把宽度改成非法值会在提交前被拦截", async ({ page }) => {

@@ -10,6 +10,28 @@ test.describe("手写生成主流程（真实后端渲染）", () => {
     await page.getByTestId("preview-btn").click();
 
     await expectPreviewImageLoaded(page);
+    const dimensions = await page.getByTestId("preview-image").evaluate((image) => ({
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+    }));
+    expect(dimensions).toEqual({ width: 400, height: 300 });
+  });
+
+  test("未设置背景和高度时按文字内容裁切预览图", async ({ page }) => {
+    await openHome(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+    await fillText(page, "自动裁切测试");
+
+    await page.getByTestId("preview-btn").click();
+
+    await expectPreviewImageLoaded(page);
+    const dimensions = await page.getByTestId("preview-image").evaluate((image) => ({
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+    }));
+    expect(dimensions.width).toBe(2481);
+    expect(dimensions.height).toBeGreaterThan(100);
+    expect(dimensions.height).toBeLessThan(3507);
   });
 
   test("生成完整手写图片：下载 zip 且内容是真实压缩包", async ({ page }) => {

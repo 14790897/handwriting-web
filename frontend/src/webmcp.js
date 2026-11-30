@@ -136,8 +136,8 @@ const SETTING_DESCRIPTIONS = {
   font: "字体文件名，取值必须来自 handwriting_list_fonts 返回的 fonts；省略则沿用页面当前字体。Font file name from handwriting_list_fonts.",
   font_size: "字号（像素），默认沿用页面当前值。Font size in pixels.",
   line_spacing: "行距（像素），必须不小于字号。Line spacing in pixels; must be >= font_size.",
-  width: "页面宽度（像素），需与 height 同时提供。Page width in pixels; provide together with height.",
-  height: "页面高度（像素），需与 width 同时提供。Page height in pixels; provide together with width.",
+  width: "页面宽度（像素），省略时沿用页面当前值；未设置时后端默认 2481。Page width in pixels; omitted uses the current page value, or 2481 when unset.",
+  height: "页面高度（像素），省略时沿用页面当前值；设 auto_height 为 true 才按文字内容自动裁切。Page height in pixels; omitted uses the current page value. Set auto_height to true to crop to the text.",
   margin_top: "上边距（像素）。Top margin in pixels.",
   margin_bottom: "下边距（像素）。Bottom margin in pixels.",
   margin_left: "左边距（像素）。Left margin in pixels.",
@@ -250,6 +250,11 @@ function buildToolDefinitions(host) {
             description: "要生成的手写文字，支持中英文和换行。Text to render as handwriting.",
           },
           ...settingProperties,
+        auto_height: {
+          type: "boolean",
+          description:
+            "设为 true 时清除固定页面高度，并按文字内容自动裁切；不能与 height 或背景图同时使用。Set true to clear the fixed page height and crop to the text; cannot be combined with height or a background image.",
+        },
           include_image: {
             type: "boolean",
             description:

@@ -1,4 +1,5 @@
 import asyncio
+import io
 import unittest
 from unittest.mock import patch
 
@@ -42,7 +43,7 @@ def build_params(**overrides):
     return GenerateHandwritingParams(**values)
 
 
-def capture_template(params):
+def capture_template(params, background_image=None):
     captured = {}
 
     def capture(*args, **kwargs):
@@ -57,13 +58,53 @@ def capture_template(params):
     ):
         asyncio.run(
             generate_handwriting_impl(
-                "http://localhost/", params, font_file=b"test-font"
+                "http://localhost/",
+                params,
+                font_file=b"test-font",
+                background_image=background_image,
             )
         )
     return captured["template"]
 
 
 class TransparentBackgroundTest(unittest.TestCase):
+    def test_uploaded_background_render_uses_uploaded_size_without_explicit_dimensions(self):
+        params = build_params(
+            text="AB",
+            width=None,
+            height=None,
+            font_option="青叶手写体.ttf",
+            full_preview="false",
+        )
+        source = Image.new("RGB", (800, 1000), "white")
+        image_data = io.BytesIO()
+        source.save(image_data, format="PNG")
+
+        with patch("app.psutil.cpu_percent", return_value=0):
+            response = asyncio.run(
+                generate_handwriting_impl(
+                    "http://localhost/",
+                    params,
+                    background_image=image_data.getvalue(),
+                    font_file=None,
+                )
+            )
+
+        self.assertEqual(response.status_code, 200)
+        rendered = Image.open(io.BytesIO(response.body))
+        self.assertEqual(rendered.size, (800, 1000))
+
+    def test_uploaded_background_keeps_its_size_without_explicit_dimensions(self):
+        params = build_params(width=None, height=None)
+        source = Image.new("RGB", (800, 1000), "white")
+        image_data = io.BytesIO()
+        source.save(image_data, format="PNG")
+
+        template = capture_template(params, background_image=image_data.getvalue())
+
+        self.assertEqual(template.get_background().size, (800, 1000))
+        self.assertEqual(template.get_background().mode, "RGB")
+
     def test_transparent_export_uses_empty_rgba_canvas_with_opaque_ink(self):
         template = capture_template(build_params(transparent_background="true"))
         background = template.get_background()

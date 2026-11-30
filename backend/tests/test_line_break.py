@@ -109,6 +109,69 @@ def drawn_lines(text, template, seed):
 
 
 class WordBreakTest(unittest.TestCase):
+    def test_auto_height_crops_each_page_to_its_rendered_text(self):
+        template = latin_template()
+        pages = list(
+            handwrite_with_page_breaks(
+                "A short line\nAnother short line", template, auto_height=True
+            )
+        )
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].width, PAGE_WIDTH)
+        self.assertGreater(pages[0].height, 2 * MARGIN)
+        self.assertLess(pages[0].height, PAGE_HEIGHT)
+
+    def test_auto_height_preserves_notebook_rules(self):
+        template = latin_template()
+        page = next(
+            iter(
+                handwrite_with_page_breaks(
+                    "A short line", template, auto_height=True, underlined=True
+                )
+            )
+        )
+
+        self.assertLess(page.height, PAGE_HEIGHT)
+        self.assertEqual(page.getpixel((PAGE_WIDTH // 2, MARGIN + 60)), (0, 0, 0))
+
+    def test_auto_height_keeps_transparent_background(self):
+        template = Template(
+            background=Image.new("RGBA", (PAGE_WIDTH, PAGE_HEIGHT), (0, 0, 0, 0)),
+            font=ImageFont.truetype(str(FONT_PATH), size=FONT_SIZE),
+            line_spacing=60,
+            left_margin=MARGIN,
+            top_margin=MARGIN,
+            right_margin=MARGIN,
+            bottom_margin=MARGIN,
+            line_spacing_sigma=0,
+            font_size_sigma=0,
+            word_spacing_sigma=0,
+            perturb_x_sigma=0,
+            perturb_y_sigma=0,
+            perturb_theta_sigma=0,
+            ink_depth_sigma=0,
+            fill=(0, 0, 0, 255),
+        )
+        page = next(
+            iter(handwrite_with_page_breaks("A short line", template, auto_height=True))
+        )
+
+        self.assertLess(page.height, PAGE_HEIGHT)
+        self.assertEqual(page.getpixel((0, 0))[3], 0)
+        self.assertEqual(page.getchannel("A").getextrema()[1], 255)
+
+    def test_auto_height_keeps_manual_page_breaks(self):
+        template = latin_template()
+        pages = list(
+            handwrite_with_page_breaks(
+                "First page\n---\nSecond page", template, auto_height=True
+            )
+        )
+
+        self.assertEqual(len(pages), 2)
+        self.assertTrue(all(page.height < PAGE_HEIGHT for page in pages))
+
     def test_english_words_are_not_split(self):
         text = "The quick brown fox jumps over the lazy dog"
 

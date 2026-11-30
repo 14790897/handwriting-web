@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import copy
 import itertools
 import json
 import math
@@ -29,9 +30,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 # 而 generate_handwriting_impl 整体运行在 BackgroundTask 里，HTTP 请求已秒回，
 # 所以 run_in_threadpool 在此场景下无法真正释放事件循环。
 from handright import Template, handwrite
+from handright._core import _Renderer, _draft
 
 # from threading import Thread
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from linebreak import break_lines
 
@@ -854,7 +856,76 @@ def _wrap_text(text, template):
     return "\n".join(output)
 
 
-def handwrite_with_page_breaks(text, template):
+DEFAULT_AUTO_PAGE_WIDTH = 2481
+MAX_AUTO_PAGE_DIMENSION = 65534
+
+
+def _handwrite_auto_height(text, template, underlined=False):
+    """按排版后的笔迹范围裁切单页高度，保留边距与模板背景。"""
+    width = template.get_size()[0]
+    top_margin = template.get_top_margin()
+    bottom_margin = template.get_bottom_margin()
+    line_spacing = template.get_line_spacing()
+    font_size = template.get_font().size
+    # 2026-11-30：给笔迹的纵向随机偏移和旋转留出绘制空间，完成渲染后再按实际笔迹裁切。
+    render_padding = math.ceil(
+        8 * abs(template.get_perturb_y_sigma())
+        + 2 * font_size * abs(template.get_perturb_theta_sigma())
+        + 8
+    )
+    layout_height = MAX_AUTO_PAGE_DIMENSION - render_padding - bottom_margin
+    if layout_height < top_margin + line_spacing + bottom_margin:
+        raise ValueError("自动高度生成参数超出图片尺寸上限")
+
+    # 2026-11-30：handright 的分页器按背景图尺寸排版。用 1-bit 临时画布容纳完整长页，
+    # 最终仍逐页渲染到按实际内容计算的 RGB/RGBA 画布，避免创建超大彩色图片。
+    layout_template = copy.copy(template)
+    layout_template.set_background(Image.new("1", (width, layout_height), 1))
+    minimum_height = top_margin + line_spacing + bottom_margin
+
+    for page in _draft(text, (layout_template,), seed=None):
+        content_box = page.image.getbbox()
+        content_bottom = content_box[3] if content_box else top_margin
+        render_height = max(
+            minimum_height,
+            content_bottom + render_padding + bottom_margin,
+        )
+        if render_height > MAX_AUTO_PAGE_DIMENSION:
+            raise ValueError("自动生成的图片高度超出 65534 像素上限")
+
+        page_template = copy.copy(template)
+        page_template.set_background(
+            create_notebook_image(
+                width,
+                render_height,
+                line_spacing,
+                top_margin,
+                bottom_margin,
+                template.get_left_margin(),
+                template.get_right_margin(),
+                font_size,
+                "true" if underlined else "false",
+                transparent=template.get_background().mode == "RGBA",
+            )
+        )
+        image = _Renderer((page_template,), seed=None)(page)
+
+        # 2026-11-30：比较渲染结果与原始画布，只让笔迹确定截断位置，纸张横线不会扩展图片。
+        difference_box = ImageChops.difference(
+            image, page_template.get_background()
+        ).getbbox()
+        rendered_bottom = difference_box[3] if difference_box else top_margin
+        crop_bottom = min(
+            render_height,
+            max(
+                minimum_height,
+                max(content_bottom, rendered_bottom) + bottom_margin,
+            ),
+        )
+        yield image.crop((0, 0, width, crop_bottom))
+
+
+def handwrite_with_page_breaks(text, template, auto_height=False, underlined=False):
     """Render text while honoring manual page-break and alignment markers."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
 
@@ -863,7 +934,12 @@ def handwrite_with_page_breaks(text, template):
     # 2026-10-31：分页在未对齐的原文上切，右对齐与断行改由 _wrap_text 逐行处理，
     # 避免右对齐行被二次断行。
     if not _PAGE_BREAK_RE.search(normalized):
-        return handwrite(_wrap_text(normalized, template), template)
+        wrapped = _wrap_text(normalized, template)
+        return (
+            _handwrite_auto_height(wrapped, template, underlined)
+            if auto_height
+            else handwrite(wrapped, template)
+        )
 
     raw_chunks = _PAGE_BREAK_RE.split(normalized)
     chunks = []
@@ -880,10 +956,16 @@ def handwrite_with_page_breaks(text, template):
     logger.info("manual page break detected: %s chunk(s)", len(chunks))
 
     if not chunks:
-        return handwrite("", template)
-    return itertools.chain.from_iterable(
-        handwrite(chunk, template) for chunk in chunks
-    )
+        return (
+            _handwrite_auto_height("", template, underlined)
+            if auto_height
+            else handwrite("", template)
+        )
+    if auto_height:
+        return itertools.chain.from_iterable(
+            _handwrite_auto_height(chunk, template, underlined) for chunk in chunks
+        )
+    return itertools.chain.from_iterable(handwrite(chunk, template) for chunk in chunks)
 
 
 def handle_exceptions(f):
@@ -1047,18 +1129,22 @@ async def generate_handwriting_impl(
         and data["pdf_save"] != "true"
     )
 
-    # 如果用户提供了宽度和高度，创建一个新的笔记本背景图像
-    if "width" in data and "height" in data:
+    auto_height = False
+    has_width = data.get("width") not in (None, "")
+    has_height = data.get("height") not in (None, "")
+    line_spacing = int(data.get("line_spacing", 30))
+    top_margin = int(data.get("top_margin", 0))
+    bottom_margin = int(data.get("bottom_margin", 0))
+    left_margin = int(data.get("left_margin", 0))
+    right_margin = int(data.get("right_margin", 0))
+    font_size = int(data.get("font_size", 0))
+    isUnderlined = data.get("isUnderlined", "false")
+
+    # 2026-11-30：显式宽高优先沿用固定画布；上传背景图仍沿用图片自身尺寸。
+    if has_width and has_height:
         report_progress("prepare_background", "正在创建背景图", 20)
-        line_spacing = int(data.get("line_spacing", 30))
-        top_margin = int(data.get("top_margin", 0))
-        bottom_margin = int(data.get("bottom_margin", 0))
-        left_margin = int(data.get("left_margin", 0))
-        right_margin = int(data.get("right_margin", 0))
         width = int(data["width"])
         height = int(data["height"])
-        font_size = int(data.get("font_size", 0))
-        isUnderlined = data.get("isUnderlined", False)
         background_image_obj = create_notebook_image(
             width,
             height,
@@ -1072,17 +1158,9 @@ async def generate_handwriting_impl(
             transparent=transparent_background,
         )
 
-    else:
-        # 否则使用用户上传的背景图像
+    elif background_image is not None:
+        # 没有完整显式宽高时，继续使用用户上传的背景图像。
         report_progress("prepare_background", "正在读取背景图", 20)
-        if background_image is None:
-            return JSONResponse(
-                {
-                    "status": "fail",
-                    "message": "Missing required field: background_image",
-                },
-                status_code=400,
-            )
         if isinstance(background_image, (bytes, bytearray)):
             image_data = io.BytesIO(background_image)
         else:
@@ -1106,6 +1184,28 @@ async def generate_handwriting_impl(
             return JSONResponse(
                 {"status": "error", "message": "Invalid image format"}, status_code=400
             )
+    else:
+        # 2026-11-30：没有背景图时，宽度可选，默认按常用 A4 像素宽度排版；没有高度则自动裁切。
+        report_progress("prepare_background", "正在创建自动高度画布", 20)
+        width = int(data["width"]) if has_width else DEFAULT_AUTO_PAGE_WIDTH
+        auto_height = not has_height
+        height = (
+            int(data["height"])
+            if has_height
+            else top_margin + line_spacing + bottom_margin
+        )
+        background_image_obj = create_notebook_image(
+            width,
+            height,
+            line_spacing,
+            top_margin,
+            bottom_margin,
+            left_margin,
+            right_margin,
+            font_size,
+            isUnderlined,
+            transparent=transparent_background,
+        )
 
     text_to_generate = data["text"]
 
@@ -1236,7 +1336,9 @@ async def generate_handwriting_impl(
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，只做文本排版（毫秒级），
         # 真正的 CPU 密集渲染在下方 for 循环消费 images 时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, auto_height, isUnderlined == "true"
+        )
         logger.info("handwrite initial images generated successfully")
         # 创建项目内的临时目录，避免使用系统临时目录
         project_temp_base = "./temp"
@@ -1353,7 +1455,9 @@ async def generate_handwriting_impl(
         temp_pdf_file_path = None  # 初始化变量
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，CPU 密集渲染在 generate_pdf 内部消费时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, auto_height, isUnderlined == "true"
+        )
         try:
             report_progress("packaging", "正在导出PDF文件", 92)
             # generate_pdf 会消费惰性 images，渲染在此函数内完成

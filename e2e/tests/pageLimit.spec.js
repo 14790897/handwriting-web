@@ -17,6 +17,12 @@ test.describe("生产站页数上限", () => {
     expect(MAX_PAGES).toBe(10);
   });
 
+  test("无显式高度时使用渲染引擎支持的自动分页高度", async () => {
+    const { MAX_AUTO_PAGE_HEIGHT } = await loadPageLimit();
+
+    expect(MAX_AUTO_PAGE_HEIGHT).toBe(65534);
+  });
+
   test("只有超过上限才需要弹窗", async () => {
     const { MAX_PAGES, exceedsPageLimit } = await loadPageLimit();
 

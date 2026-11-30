@@ -4,6 +4,8 @@
 // 后来 ee944c8c（"fix: rm zip"）把它改成了 15，只有截断跟着变、文案没动，于是用户被告知
 // 「最多 10 页」却拿到 15 页（issue #72）。抽成一个常量，让三处共用一个来源。
 export const MAX_PAGES = 10;
+// 与 handright 的单张图片最大边长一致；无显式高度时按自动分页容量估算。
+export const MAX_AUTO_PAGE_HEIGHT = 65534;
 
 // 预计页数是否超过上限；只有超过时才需要弹窗确认。
 export function exceedsPageLimit(estimatedPages) {
