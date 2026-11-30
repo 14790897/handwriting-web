@@ -74,4 +74,22 @@ test.describe("手写生成主流程（真实后端渲染）", () => {
     await expect(page.getByText("字体大小不能大于行间距")).toBeVisible();
     expect(requested).toBe(false);
   });
+
+  test("宽高留空且没有背景图时，页面按文字内容自动裁切", async ({ page }) => {
+    await openHome(page);
+    await useSmallCanvas(page, { fontSize: 50, lineSpacing: 60 });
+    await page.getByTestId("clear-dimensions-btn").click();
+    await expect(page.getByTestId("auto-page-size-hint")).toBeVisible();
+    await fillText(page, "自动裁切");
+
+    await page.getByTestId("preview-btn").click();
+
+    await expectPreviewImageLoaded(page);
+    const size = await page.getByTestId("preview-image").evaluate((el) => ({
+      width: el.naturalWidth,
+      height: el.naturalHeight,
+    }));
+    // 一行字：行距 60 + 上下边距 20 + 20；宽度用后端默认页宽
+    expect(size).toEqual({ width: 2481, height: 100 });
+  });
 });

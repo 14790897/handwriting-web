@@ -486,6 +486,24 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 
+# 2026-11-30 issue #115：没有背景图、也没填宽高时，按文字实际内容自动裁切页面。
+# 宽度沿用前端默认页宽（A4 @300dpi 的比例）；高度 = 行数 × 行距 + 上下边距，
+# 超过 AUTO_PAGE_MAX_HEIGHT 就退回整页排版，由 handright 正常分页，
+# 避免长文本生成一张几万像素高的巨图。
+AUTO_PAGE_DEFAULT_WIDTH = 2481
+AUTO_PAGE_MAX_HEIGHT = 3507
+
+
+def parse_page_dimension(value) -> Optional[int]:
+    """把表单里的宽/高解析成整数；空串与 None 都按“未提供”处理。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return int(text)
+
+
 # 创建一个新的白色图片，并添加间隔的线条作为背景
 def create_notebook_image(
     width,
@@ -517,6 +535,51 @@ def create_notebook_image(
             y += line_spacing  # 每次循环，y坐标增加行间距
         # draw.line((left_margin, y, width - right_margin, y), fill="black")
     return image
+
+
+def create_handwriting_template(background, font, data, transparent_background):
+    """按表单参数构造 handright 模板。
+
+    2026-11-30 issue #115：自动高度需要先用一个“一行高”的模板量行数、再用正式
+    尺寸的模板渲染，所以把构造逻辑抽出来，两处共用同一套参数。
+    """
+    return Template(
+        background=background,
+        font=font,
+        # 透明画布是 RGBA，handright 按通道数推出的默认 fill 是 (0, 0, 0, 0)，
+        # 笔画会完全透明，这里显式给不透明的黑色
+        fill=(0, 0, 0, 255) if transparent_background else None,
+        line_spacing=int(data["line_spacing"]),  # + int(data["font_size"])
+        # fill=ast.literal_eval(data["fill"])[:3],  # Ignore the alpha value
+        # fill=(0),#如果feel是只有一个颜色的话那么在改变墨水的时候会导致R变化而GB不变化,颜色会变红 9.17
+        left_margin=int(data["left_margin"]),
+        top_margin=int(data["top_margin"]),
+        right_margin=int(data["right_margin"]) - int(data["word_spacing"]) * 2,
+        bottom_margin=int(data["bottom_margin"]),
+        word_spacing=int(data["word_spacing"]),
+        line_spacing_sigma=int(data["line_spacing_sigma"]),  # 行间距随机扰动
+        font_size_sigma=int(data["font_size_sigma"]),  # 字体大小随机扰动
+        word_spacing_sigma=int(data["word_spacing_sigma"]),  # 字间距随机扰动
+        # Keep handright's full default end_chars set so closing punctuation,
+        # such as right quotes, stays on the previous line.
+        perturb_x_sigma=int(data["perturb_x_sigma"]),  # 笔画横向偏移随机扰动
+        perturb_y_sigma=int(data["perturb_y_sigma"]),  # 笔画纵向偏移随机扰动
+        perturb_theta_sigma=float(data["perturb_theta_sigma"]),  # 笔画旋转偏移随机扰动
+        strikethrough_probability=float(
+            data["strikethrough_probability"]
+        ),  # 删除线概率
+        strikethrough_length_sigma=float(
+            data["strikethrough_length_sigma"]
+        ),  # 删除线长度随机扰动
+        strikethrough_width_sigma=float(
+            data["strikethrough_width_sigma"]
+        ),  # 删除线宽度随机扰动
+        strikethrough_angle_sigma=float(
+            data["strikethrough_angle_sigma"]
+        ),  # 删除线角度随机扰动
+        strikethrough_width=float(data["strikethrough_width"]),  # 删除线宽度
+        ink_depth_sigma=float(data["ink_depth_sigma"]),  # 墨水深度随机扰动
+    )
 
 
 def _docx_paragraph_text(paragraph):
@@ -854,8 +917,12 @@ def _wrap_text(text, template):
     return "\n".join(output)
 
 
-def handwrite_with_page_breaks(text, template):
-    """Render text while honoring manual page-break and alignment markers."""
+def split_text_pages(text, template):
+    """按手动分页标记把文本切成逐页的文本；每页已完成右对齐与英文断行。
+
+    2026-11-30 issue #115：自动计算页面高度前要先拿到逐页文本，再交给 handright
+    排版数行数，所以从 handwrite_with_page_breaks 里拆出来。
+    """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
 
     # 2026-10-25：先按原始文本切分页，再对每个分块断行。如果先断行，段落末尾
@@ -863,7 +930,7 @@ def handwrite_with_page_breaks(text, template):
     # 2026-10-31：分页在未对齐的原文上切，右对齐与断行改由 _wrap_text 逐行处理，
     # 避免右对齐行被二次断行。
     if not _PAGE_BREAK_RE.search(normalized):
-        return handwrite(_wrap_text(normalized, template), template)
+        return [_wrap_text(normalized, template)]
 
     raw_chunks = _PAGE_BREAK_RE.split(normalized)
     chunks = []
@@ -878,11 +945,43 @@ def handwrite_with_page_breaks(text, template):
         if chunk.strip():
             chunks.append(_wrap_text(chunk, template))
     logger.info("manual page break detected: %s chunk(s)", len(chunks))
+    return chunks
 
+
+def measure_text_line_counts(chunks, template, seeds):
+    """数出每页排版实际需要多少行。
+
+    2026-11-30 issue #115：把页面高度设成刚好一行时，handright 每画一行就换页，
+    数页数就是行数。mapper 直接返回页面、不渲染笔画，所以这一步只做排版，很便宜。
+    调用方必须把同一组 seeds 传给正式渲染 —— 排版受随机扰动影响，两次排版用不同
+    随机序列时行数可能差一行，最后一行会溢出到下一页。
+    """
+    counts = []
+    for chunk, seed in zip(chunks, seeds):
+        pages = handwrite(
+            chunk,
+            template,
+            seed=seed,
+            mapper=lambda renderer, pages: pages,
+        )
+        counts.append(sum(1 for _ in pages))
+    return counts
+
+
+def handwrite_with_page_breaks(text, template, seeds=None):
+    """Render text while honoring manual page-break and alignment markers."""
+    chunks = split_text_pages(text, template)
     if not chunks:
         return handwrite("", template)
+    if seeds is None and len(chunks) == 1:
+        # 没有分页符时保持原来的返回类型（handwrite 的惰性迭代器）
+        return handwrite(chunks[0], template)
+    if seeds is None:
+        return itertools.chain.from_iterable(
+            handwrite(chunk, template) for chunk in chunks
+        )
     return itertools.chain.from_iterable(
-        handwrite(chunk, template) for chunk in chunks
+        handwrite(chunk, template, seed=seed) for chunk, seed in zip(chunks, seeds)
     )
 
 
@@ -1036,10 +1135,6 @@ async def generate_handwriting_impl(
             },
             status_code=500,
         )
-    # 如果存在height和width，就创建一个新的背景图     todo
-    # height=int(data["height"]),
-    # width=int(data["width"]),
-
     # 透明背景导出：只保留笔画，不要纸张和背景图。PDF 没有 alpha 通道，
     # 这条路径忽略该开关，仍然按原来的白纸输出。
     transparent_background = (
@@ -1047,65 +1142,13 @@ async def generate_handwriting_impl(
         and data["pdf_save"] != "true"
     )
 
-    # 如果用户提供了宽度和高度，创建一个新的笔记本背景图像
-    if "width" in data and "height" in data:
-        report_progress("prepare_background", "正在创建背景图", 20)
-        line_spacing = int(data.get("line_spacing", 30))
-        top_margin = int(data.get("top_margin", 0))
-        bottom_margin = int(data.get("bottom_margin", 0))
-        left_margin = int(data.get("left_margin", 0))
-        right_margin = int(data.get("right_margin", 0))
-        width = int(data["width"])
-        height = int(data["height"])
-        font_size = int(data.get("font_size", 0))
-        isUnderlined = data.get("isUnderlined", False)
-        background_image_obj = create_notebook_image(
-            width,
-            height,
-            line_spacing,
-            top_margin,
-            bottom_margin,
-            left_margin,
-            right_margin,
-            font_size,
-            isUnderlined,
-            transparent=transparent_background,
-        )
-
-    else:
-        # 否则使用用户上传的背景图像
-        report_progress("prepare_background", "正在读取背景图", 20)
-        if background_image is None:
-            return JSONResponse(
-                {
-                    "status": "fail",
-                    "message": "Missing required field: background_image",
-                },
-                status_code=400,
-            )
-        if isinstance(background_image, (bytes, bytearray)):
-            image_data = io.BytesIO(background_image)
-        else:
-            image_data = io.BytesIO(await background_image.read())
-
-        # 使用 PIL 打开图像
-        try:
-            background_image_obj = Image.open(image_data)
-
-            if transparent_background:
-                # 透明导出不关心背景图的内容，只沿用它的尺寸
-                background_image_obj = Image.new(
-                    "RGBA", background_image_obj.size, (0, 0, 0, 0)
-                )
-            # 如果图像包含 Alpha 通道（模式为 'RGBA' 或 'LA'），则去除 Alpha 通道
-            elif background_image_obj.mode in ("RGBA", "LA"):
-                # 将图像转换为 'RGB' 模式
-                background_image_obj = background_image_obj.convert("RGB")
-
-        except IOError:
-            return JSONResponse(
-                {"status": "error", "message": "Invalid image format"}, status_code=400
-            )
+    # 2026-11-30 issue #115：宽高与背景图的组合分三种情况，背景图放在字体之后处理，
+    # 因为自动高度要先用字体排版量行数。
+    #   1. 宽高都给了        → 按给定尺寸新建笔记本背景（显式尺寸优先，忽略背景图）
+    #   2. 只缺一部分尺寸    → 缺的宽度用默认页宽，缺的高度按文字内容算
+    #   3. 有背景图          → 沿用背景图的尺寸
+    width = parse_page_dimension(data.get("width"))
+    height = parse_page_dimension(data.get("height"))
 
     text_to_generate = data["text"]
 
@@ -1161,14 +1204,14 @@ async def generate_handwriting_impl(
     logger.info(f"text_to_generate: {text_to_generate}")
     # 从表单中获取字体文件并处理 7.4
     if font_file is not None:
-        report_progress("prepare_font", "正在加载字体文件", 30)
+        report_progress("prepare_font", "正在加载字体文件", 20)
         if isinstance(font_file, (bytes, bytearray)):
             font_bytes = font_file
         else:
             font_bytes = await font_file.read()
         font = ImageFont.truetype(io.BytesIO(font_bytes), size=int(data["font_size"]))
     else:
-        report_progress("prepare_font", "正在读取系统字体", 30)
+        report_progress("prepare_font", "正在读取系统字体", 20)
         font_option = data["font_option"]
         logger.info(f"font_option: {font_option}")
         logger.info(f"font_file_names: {font_file_names}")
@@ -1192,42 +1235,109 @@ async def generate_handwriting_impl(
                 status_code=400,
             )
 
-    template = Template(
-        background=background_image_obj,
-        font=font,
-        # 透明画布是 RGBA，handright 按通道数推出的默认 fill 是 (0, 0, 0, 0)，
-        # 笔画会完全透明，这里显式给不透明的黑色
-        fill=(0, 0, 0, 255) if transparent_background else None,
-        line_spacing=int(data["line_spacing"]),  # + int(data["font_size"])
-        # fill=ast.literal_eval(data["fill"])[:3],  # Ignore the alpha value
-        # fill=(0),#如果feel是只有一个颜色的话那么在改变墨水的时候会导致R变化而GB不变化,颜色会变红 9.17
-        left_margin=int(data["left_margin"]),
-        top_margin=int(data["top_margin"]),
-        right_margin=int(data["right_margin"]) - int(data["word_spacing"]) * 2,
-        bottom_margin=int(data["bottom_margin"]),
-        word_spacing=int(data["word_spacing"]),
-        line_spacing_sigma=int(data["line_spacing_sigma"]),  # 行间距随机扰动
-        font_size_sigma=int(data["font_size_sigma"]),  # 字体大小随机扰动
-        word_spacing_sigma=int(data["word_spacing_sigma"]),  # 字间距随机扰动
-        # Keep handright's full default end_chars set so closing punctuation,
-        # such as right quotes, stays on the previous line.
-        perturb_x_sigma=int(data["perturb_x_sigma"]),  # 笔画横向偏移随机扰动
-        perturb_y_sigma=int(data["perturb_y_sigma"]),  # 笔画纵向偏移随机扰动
-        perturb_theta_sigma=float(data["perturb_theta_sigma"]),  # 笔画旋转偏移随机扰动
-        strikethrough_probability=float(
-            data["strikethrough_probability"]
-        ),  # 删除线概率
-        strikethrough_length_sigma=float(
-            data["strikethrough_length_sigma"]
-        ),  # 删除线长度随机扰动
-        strikethrough_width_sigma=float(
-            data["strikethrough_width_sigma"]
-        ),  # 删除线宽度随机扰动
-        strikethrough_angle_sigma=float(
-            data["strikethrough_angle_sigma"]
-        ),  # 删除线角度随机扰动
-        strikethrough_width=float(data["strikethrough_width"]),  # 删除线宽度
-        ink_depth_sigma=float(data["ink_depth_sigma"]),  # 墨水深度随机扰动
+    line_spacing = int(data.get("line_spacing", 30))
+    top_margin = int(data.get("top_margin", 0))
+    bottom_margin = int(data.get("bottom_margin", 0))
+    left_margin = int(data.get("left_margin", 0))
+    right_margin = int(data.get("right_margin", 0))
+    font_size = int(data.get("font_size", 0))
+    isUnderlined = data.get("isUnderlined", False)
+
+    # 自动高度时逐页排版用的随机种子；None 表示沿用原来的“不给种子”行为
+    render_seeds = None
+
+    if width is not None and height is not None:
+        # 显式宽高优先（原有行为）
+        report_progress("prepare_background", "正在创建背景图", 30)
+        background_image_obj = create_notebook_image(
+            width,
+            height,
+            line_spacing,
+            top_margin,
+            bottom_margin,
+            left_margin,
+            right_margin,
+            font_size,
+            isUnderlined,
+            transparent=transparent_background,
+        )
+    elif background_image is not None:
+        # 否则使用用户上传的背景图像
+        report_progress("prepare_background", "正在读取背景图", 30)
+        if isinstance(background_image, (bytes, bytearray)):
+            image_data = io.BytesIO(background_image)
+        else:
+            image_data = io.BytesIO(await background_image.read())
+
+        # 使用 PIL 打开图像
+        try:
+            background_image_obj = Image.open(image_data)
+
+            if transparent_background:
+                # 透明导出不关心背景图的内容，只沿用它的尺寸
+                background_image_obj = Image.new(
+                    "RGBA", background_image_obj.size, (0, 0, 0, 0)
+                )
+            # 如果图像包含 Alpha 通道（模式为 'RGBA' 或 'LA'），则去除 Alpha 通道
+            elif background_image_obj.mode in ("RGBA", "LA"):
+                # 将图像转换为 'RGB' 模式
+                background_image_obj = background_image_obj.convert("RGB")
+
+        except IOError:
+            return JSONResponse(
+                {"status": "error", "message": "Invalid image format"}, status_code=400
+            )
+    else:
+        # 2026-11-30 issue #115：既没有完整尺寸也没有背景图 —— 按文字内容裁切页面。
+        # 宽度用默认页宽，高度按“行数 × 行距 + 上下边距”算；行数交给 handright
+        # 自己的排版数出来（measure_text_line_counts），和正式渲染用同一组随机种子。
+        width = AUTO_PAGE_DEFAULT_WIDTH if width is None else width
+        line_height = top_margin + line_spacing + bottom_margin
+        if height is None:
+            report_progress("prepare_background", "正在按文字内容计算页面高度", 30)
+            measure_template = create_handwriting_template(
+                create_notebook_image(
+                    width,
+                    line_height,
+                    line_spacing,
+                    top_margin,
+                    bottom_margin,
+                    left_margin,
+                    right_margin,
+                    font_size,
+                    False,
+                ),
+                font,
+                data,
+                transparent_background=False,
+            )
+            chunks = split_text_pages(text_to_generate, measure_template)
+            render_seeds = [uuid4().hex for _ in chunks]
+            line_counts = measure_text_line_counts(
+                chunks, measure_template, render_seeds
+            )
+            # 空文本按一行算，免得高度低于 handright 的下限
+            content_lines = max(line_counts, default=0) or 1
+            height = content_lines * line_spacing + top_margin + bottom_margin
+            # 长文本退回整页排版，由 handright 分页；高度至少能放下第一行
+            height = max(min(height, AUTO_PAGE_MAX_HEIGHT), line_height)
+        else:
+            report_progress("prepare_background", "正在创建背景图", 30)
+        background_image_obj = create_notebook_image(
+            width,
+            height,
+            line_spacing,
+            top_margin,
+            bottom_margin,
+            left_margin,
+            right_margin,
+            font_size,
+            isUnderlined,
+            transparent=transparent_background,
+        )
+
+    template = create_handwriting_template(
+        background_image_obj, font, data, transparent_background
     )
 
     # 创建一个BytesIO对象，用于保存.zip文件的内容
@@ -1236,7 +1346,9 @@ async def generate_handwriting_impl(
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，只做文本排版（毫秒级），
         # 真正的 CPU 密集渲染在下方 for 循环消费 images 时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, seeds=render_seeds
+        )
         logger.info("handwrite initial images generated successfully")
         # 创建项目内的临时目录，避免使用系统临时目录
         project_temp_base = "./temp"
@@ -1353,7 +1465,9 @@ async def generate_handwriting_impl(
         temp_pdf_file_path = None  # 初始化变量
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，CPU 密集渲染在 generate_pdf 内部消费时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, seeds=render_seeds
+        )
         try:
             report_progress("packaging", "正在导出PDF文件", 92)
             # generate_pdf 会消费惰性 images，渲染在此函数内完成

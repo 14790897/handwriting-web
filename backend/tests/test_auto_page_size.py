@@ -1,0 +1,138 @@
+"""没有背景图、也没填宽高时按文字内容自动裁切页面（issue #115）。
+
+以前这种情况会直接回 400 "Missing required field: background_image"，
+现在宽度缺省用默认页宽，高度 = 行数 × 行距 + 上下边距；行数由 handright
+自己的排版数出来，超过默认页高就退回整页排版。
+"""
+
+import asyncio
+import base64
+import io
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import app as app_module
+from app import GenerateHandwritingParams, generate_handwriting_impl
+
+FONT_PATH = Path(__file__).resolve().parents[1] / "font_assets" / "云烟体.ttf"
+
+
+def build_params(**overrides):
+    values = dict(
+        text="第一行\n第二行",
+        font_size="40",
+        line_spacing="60",
+        fill="(0, 0, 0, 255)",
+        left_margin="10",
+        top_margin="10",
+        right_margin="10",
+        bottom_margin="10",
+        word_spacing="0",
+        line_spacing_sigma="0",
+        font_size_sigma="0",
+        word_spacing_sigma="0",
+        perturb_x_sigma="0",
+        perturb_y_sigma="0",
+        perturb_theta_sigma="0",
+        preview="true",
+        full_preview="true",
+    )
+    values.update(overrides)
+    return GenerateHandwritingParams(**values)
+
+
+def render_pages(params):
+    """直接跑 generate_handwriting_impl，返回解码后的每页图片。"""
+    with patch("app.psutil.cpu_percent", return_value=0):
+        response = asyncio.run(
+            generate_handwriting_impl(
+                "http://localhost/",
+                params,
+                background_image=None,
+                font_file=FONT_PATH.read_bytes(),
+            )
+        )
+    payload = json.loads(response.body)
+    assert payload["status"] == "success", payload
+    pages = []
+    for encoded in payload["images"]:
+        image = Image.open(io.BytesIO(base64.b64decode(encoded)))
+        image.load()
+        pages.append(image)
+    return pages
+
+
+class AutoPageSizeTest(unittest.TestCase):
+    def test_missing_dimensions_crop_page_to_text_height(self):
+        """宽高都留空：宽度用默认页宽，高度正好放下两行。"""
+        pages = render_pages(build_params())
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 2 * 60 + 10 + 10))
+
+    def test_line_count_comes_from_handright_layout(self):
+        """行数按实际排版算：三行文字高度就是三行，不多留空白。"""
+        pages = render_pages(build_params(text="一\n二\n三"))
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 3 * 60 + 10 + 10))
+
+    def test_height_missing_uses_given_width_and_crops_to_text(self):
+        """只填宽度、不填高度时，高度仍按文字内容算。"""
+        pages = render_pages(build_params(width="600", text="自动高度"))
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].size, (600, 60 + 10 + 10))
+
+    def test_width_missing_uses_default_width_and_given_height(self):
+        """只填高度、不填宽度时，宽度补默认页宽。"""
+        pages = render_pages(build_params(height="300", text="显式高度"))
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(
+            pages[0].size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 300)
+        )
+
+    def test_explicit_dimensions_keep_working(self):
+        """显式宽高是原有路径，不能被自动裁切改写。"""
+        pages = render_pages(build_params(width="400", height="300", text="显式尺寸"))
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].size, (400, 300))
+
+    def test_long_text_falls_back_to_paginated_default_height(self):
+        """行数折算的高度超过上限时退回整页排版，由 handright 分页。"""
+        # 把上限调小，避免测试真的去渲染 3507px 高的整页
+        with patch.object(app_module, "AUTO_PAGE_MAX_HEIGHT", 100):
+            pages = render_pages(
+                build_params(
+                    text="字" * 800,
+                    font_size="20",
+                    line_spacing="30",
+                    left_margin="5",
+                    top_margin="5",
+                    right_margin="5",
+                    bottom_margin="5",
+                )
+            )
+
+        self.assertGreaterEqual(len(pages), 2)
+        for page in pages:
+            self.assertEqual(page.size[0], app_module.AUTO_PAGE_DEFAULT_WIDTH)
+            self.assertEqual(page.size[1], 100)
+
+    def test_manual_page_break_keeps_each_page_cropped(self):
+        """手动分页符仍然生效：每页各自按内容裁切，不合并成一张长图。"""
+        pages = render_pages(build_params(text="第一页\n---\n第二页"))
+
+        self.assertEqual(len(pages), 2)
+        for page in pages:
+            self.assertEqual(page.size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 60 + 10 + 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

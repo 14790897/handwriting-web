@@ -107,6 +107,9 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <p v-if="!isDimensionSpecified && !isBackgroundImageSpecified" class="dimension-hint" data-testid="auto-page-size-hint">
+          {{ $t('message.autoPageSizeHint') }}
+        </p>
 
         <div class="check-container">
           <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2" v-model="isUnderlined">
@@ -399,6 +402,9 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <p v-if="!isDimensionSpecified && !isBackgroundImageSpecified" class="dimension-hint" data-testid="auto-page-size-hint">
+          {{ $t('message.autoPageSizeHint') }}
+        </p>
 
         <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2"
           v-model="isUnderlined">
@@ -2607,9 +2613,6 @@ export default {
         if (text.length > 10000) {
           throw new WebMcpError('text_too_long', 'text 超过 10000 字符上限，请分段生成。text exceeds the 10000 character limit; split it.');
         }
-        if ((!this.width || !this.height) && !this.backgroundImage) {
-          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
-        }
 
         this.setTextFromTool(text);
         this.ensureWithinPageLimit(text);
@@ -2618,9 +2621,6 @@ export default {
         await this.waitForGenerateCooldown(signal);
         await this.validateToolSettingsBeforeSubmit(input, signal);
         this.setTextFromTool(text);
-        if ((!this.width || !this.height) && !this.backgroundImage) {
-          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
-        }
         this.ensureWithinPageLimit(text);
         throwIfAborted(signal);
 
@@ -2992,6 +2992,14 @@ export default {
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+/* 宽高都留空时按文字内容自动裁切页面（issue #115），提示文字弱化显示 */
+.panel-settings .dimension-hint {
+  margin: -2px 0 8px;
+  color: #6c757d;
+  font-size: 0.78rem;
+  line-height: 1.4;
 }
 
 .panel-settings .label-container label {

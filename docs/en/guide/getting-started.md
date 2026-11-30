@@ -4,7 +4,8 @@
 
 1. **Enter text** — type into the middle text box, or click "Choose File" to upload a document.
 2. **Pick a font** — choose one of the server's fonts, or upload your own `.ttf`.
-3. **Set the paper** — either give a width and height (the app generates ruled paper), or upload a background image.
+3. **Set the paper** — give a width and height (the app generates ruled paper), upload a
+   background image, or leave both empty to fit the page to your text.
 4. **Tune parameters** — the defaults are fine to start with; see [Parameters](parameters.md) to fine-tune.
 5. **Click "Preview Handwrite Image"** — the result appears on the right, with page navigation if there is more than one page.
 6. **Export** — "Generate Full Handwriting Image" gives you a zip of PNGs; "Generate PDF" gives you a merged PDF.
@@ -50,10 +51,13 @@ Two options, pick one:
 
 ## Setting the paper
 
-Width/height and background image are **mutually exclusive**:
+Width/height and background image behave as follows:
 
 - Width + height given → the backend generates ruled paper (ruled or plain depends on "Add underline").
 - Background image uploaded → your image is used, and width/height are disabled.
+- Both empty and no background image → the page is cropped to your text: the width defaults to
+  2481 px and the height is line count × line spacing + top/bottom margins. Text longer than one
+  page is paginated normally.
 
 After uploading a background image you are asked whether to auto-detect margins. Answering yes
 analyses the lines in the image and fills in all four margins and the line spacing — very handy
