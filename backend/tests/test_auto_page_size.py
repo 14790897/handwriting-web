@@ -125,13 +125,34 @@ class AutoPageSizeTest(unittest.TestCase):
             self.assertEqual(page.size[0], app_module.AUTO_PAGE_DEFAULT_WIDTH)
             self.assertEqual(page.size[1], 100)
 
-    def test_manual_page_break_keeps_each_page_cropped(self):
-        """手动分页符仍然生效：每页各自按内容裁切，不合并成一张长图。"""
-        pages = render_pages(build_params(text="第一页\n---\n第二页"))
+    def test_nonzero_jitter_keeps_content_on_one_page(self):
+        """随机扰动开启时，测量与渲染共用种子，最后一行不会被挤到第二页。"""
+        # 文本必须自动换行，行数才会随扰动变化；只要求仍是一页。
+        pages = render_pages(
+            build_params(
+                text="春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。" * 3,
+                font_size="40",
+                line_spacing="60",
+                font_size_sigma="2",
+                word_spacing_sigma="2",
+                line_spacing_sigma="1",
+            )
+        )
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0].width, app_module.AUTO_PAGE_DEFAULT_WIDTH)
+        # 高度 = 行数 × 行距 + 上下边距
+        self.assertEqual((pages[0].height - 10 - 10) % 60, 0)
+
+    def test_manual_page_break_pages_share_the_auto_height(self):
+        """手动分页符仍然生效；多页共用同一个自动高度（取各页所需行数的最大值）。"""
+        pages = render_pages(build_params(text="第一页\n第二行\n---\n第三页"))
 
         self.assertEqual(len(pages), 2)
         for page in pages:
-            self.assertEqual(page.size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 60 + 10 + 10))
+            self.assertEqual(
+                page.size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 2 * 60 + 10 + 10)
+            )
 
 
 if __name__ == "__main__":

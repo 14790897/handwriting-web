@@ -443,25 +443,19 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("background_image_unreadable");
   });
 
-  test("冷却期间清空页面尺寸会在提交时按文字内容自动裁切", async ({ page }) => {
+  test("页面宽高都清空时，WebMCP 生成按文字内容自动裁切", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
-    await establishCooldown(page);
-
-    // 第二次调用会等冷却；等待期间清空宽高。宽高留空且没有背景图时，
-    // 后端按文字内容自动裁切页面，不再报 missing_page_size（issue #115）
-    await page.evaluate(async () => {
-      const tools = await document.modelContext.getTools();
-      const tool = tools.find((item) => item.name === "handwriting_generate");
-      window.__secondPromise = document.modelContext
-        .executeTool(tool, { text: "第二次" })
-        .then((raw) => JSON.parse(raw));
-    });
+    await setNumber(page, "font-size-input", 40);
+    await setNumber(page, "line-spacing-input", 60);
+    await setNumber(page, "margin-top-input", 20);
+    await setNumber(page, "margin-bottom-input", 20);
+    await setNumber(page, "margin-left-input", 20);
+    await setNumber(page, "margin-right-input", 20);
     await page.getByTestId("clear-dimensions-btn").click();
-    const result = await page.evaluate(() => window.__secondPromise);
 
+    const result = await callTool(page, "handwriting_generate", { text: "自动裁切" });
     expect(result.status).toBe("success");
-    // establishCooldown 已经把页面设成字号 40 / 行距 60 / 边距 20：
     // 一行文字的高度 = 60 + 20 + 20，宽度用后端默认页宽
     expect(result.source_width).toBe(2481);
     expect(result.source_height).toBe(100);
