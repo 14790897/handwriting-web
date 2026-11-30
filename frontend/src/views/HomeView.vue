@@ -896,17 +896,23 @@ export default {
   },
   computed: {
     isDimensionSpecified() {
-      // 当宽度或高度有值时，返回 true，这会禁用背景图片输入框
-      return !!(this.width || this.height);
+      // 非零宽高才算已指定尺寸；高度为 0 与留空相同
+      const hasHeight = this.height !== '' && this.height !== null && this.height !== undefined && Number(this.height) !== 0;
+      return !!(this.width || hasHeight);
     },
     isBackgroundImageSpecified() {
       // 当有背景图片时，返回 true，这会禁用宽度和高度输入框
       return !!this.backgroundImage;
     },
     isAutoHeightMode() {
+      const heightIsUnset =
+        this.height === '' ||
+        this.height === null ||
+        this.height === undefined ||
+        (String(this.height).trim() !== '' && Number(this.height) === 0);
       return (
         !this.isBackgroundImageSpecified &&
-        (this.height === '' || this.height === null || this.height === undefined)
+        heightIsUnset
       );
     },
 
@@ -1715,7 +1721,7 @@ export default {
       if (this.width) {
         formData.append("width", this.width);
       }
-      if (this.height) {
+      if (this.height && Number(this.height) !== 0) {
         formData.append("height", this.height);
       }
       formData.append("top_margin", normalizeMargin(this.marginTop));
@@ -1847,7 +1853,9 @@ export default {
         }
       });
 
-      if (this.height && this.height < this.marginTop + this.lineSpacing + this.marginBottom && this.isDimensionSpecified) {
+      const hasExplicitHeight =
+        this.height !== '' && this.height !== null && this.height !== undefined && Number(this.height) !== 0;
+      if (hasExplicitHeight && Number(this.height) < this.marginTop + this.lineSpacing + this.marginBottom && this.isDimensionSpecified) {
         this.errorMessage = '上边距、下边距和行间距之和不能大于高度';
         this.message = '';
         this.uploadMessage = '';
@@ -2396,7 +2404,7 @@ export default {
         font_size: Number(this.fontSize),
         line_spacing: Number(this.lineSpacing),
         width: this.width === null || this.width === '' ? null : Number(this.width),
-        height: this.height === null || this.height === '' ? null : Number(this.height),
+        height: this.height === null || this.height === '' || Number(this.height) === 0 ? null : Number(this.height),
         margin_top: Number(normalizeMargin(this.marginTop)),
         margin_bottom: Number(normalizeMargin(this.marginBottom)),
         margin_left: Number(normalizeMargin(this.marginLeft)),
@@ -2439,12 +2447,15 @@ export default {
       if (input.auto_height !== undefined && typeof input.auto_height !== 'boolean') {
         throw new WebMcpError('invalid_argument', 'auto_height 必须是布尔值。auto_height must be a boolean.');
       }
-      if (input.auto_height === true && input.height !== undefined && input.height !== null) {
+      const heightIsZero =
+        input.height === 0 ||
+        (typeof input.height === 'string' && input.height.trim() !== '' && Number(input.height) === 0);
+      if (input.auto_height === true && input.height !== undefined && input.height !== null && !heightIsZero) {
         throw new WebMcpError('invalid_argument', 'auto_height 不能与 height 同时设置。auto_height cannot be combined with height.');
       }
       // 背景图与显式宽高是互斥的两条路径：UI 会禁用宽高输入，工具也不能绕过去，
       // 否则请求会同时带背景图和宽高，后端按宽高新建页面、把用户选的背景图丢掉
-      if (this.backgroundImage && (input.width !== undefined || input.height !== undefined || input.auto_height === true)) {
+      if (this.backgroundImage && (input.width !== undefined || (input.height !== undefined && input.height !== null && !heightIsZero) || input.auto_height === true)) {
         throw new WebMcpError('background_image_active', '当前已选择背景图，不能设置页面尺寸或自动高度；请先移除背景图。A background image is active; remove page dimensions or auto_height first.');
       }
       const fieldMap = {
@@ -2485,6 +2496,7 @@ export default {
         const value = input[name];
         if (value === undefined || value === null) return;
         const parsed = Number(value);
+        if (name === 'height' && heightIsZero) return;
         if (!Number.isFinite(parsed)) {
           throw new WebMcpError('invalid_argument', `${name} 必须是数字。${name} must be a number.`);
         }
@@ -2494,7 +2506,7 @@ export default {
         }
         next[name] = rounded;
       });
-      next.auto_height = input.auto_height === true;
+      next.auto_height = input.auto_height === true || heightIsZero;
 
       ['underlined', 'english_spacing', 'transparent_background'].forEach((name) => {
         const value = input[name];
@@ -2538,7 +2550,8 @@ export default {
     // 校验应用后的最终页面设置：既用工具参数（next），也用于冷却期间用户手改后的当前状态
     validateEffectivePageSettings(next = {}) {
       const width = next.width ?? (this.width === null || this.width === '' ? null : Number(this.width));
-      const height = next.auto_height ? null : next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
+      const configuredHeight = next.auto_height ? null : next.height ?? (this.height === null || this.height === '' ? null : Number(this.height));
+      const height = configuredHeight === 0 ? null : configuredHeight;
       const fontSize = next.font_size ?? Number(this.fontSize);
       const lineSpacing = next.line_spacing ?? Number(this.lineSpacing);
       const marginTop = next.margin_top ?? Number(normalizeMargin(this.marginTop));
