@@ -67,6 +67,35 @@ def render_pages(params):
 
 
 class AutoPageSizeTest(unittest.TestCase):
+    def test_auto_page_draws_rule_under_the_last_line(self):
+        """自动高度正好填满页面时，最后一条横线也要画出来（单行页不能一条都没有）。"""
+        pages = render_pages(build_params(text="单行", isUnderlined="true"))
+
+        self.assertEqual(len(pages), 1)
+        image = pages[0]
+        self.assertEqual(image.size, (app_module.AUTO_PAGE_DEFAULT_WIDTH, 60 + 10 + 10))
+        # 最后一条横线落在 height - bottom_margin 上，右侧远离文字，只可能是横线
+        self.assertEqual(image.getpixel((2000, image.height - 10)), (0, 0, 0))
+
+    def test_invalid_dimension_values_do_not_break_background_image_path(self):
+        """背景图路径不关心宽高：客户端传了非法宽高也不能让任务失败。"""
+        background = io.BytesIO()
+        Image.new("RGB", (200, 200), "white").save(background, format="PNG")
+
+        with patch("app.psutil.cpu_percent", return_value=0):
+            response = asyncio.run(
+                generate_handwriting_impl(
+                    "http://localhost/",
+                    build_params(width="12.5", text="背景图"),
+                    background_image=background.getvalue(),
+                    font_file=FONT_PATH.read_bytes(),
+                )
+            )
+
+        payload = json.loads(response.body)
+        self.assertEqual(payload["status"], "success", payload)
+        self.assertEqual(len(payload["images"]), 1)
+
     def test_missing_dimensions_crop_page_to_text_height(self):
         """宽高都留空：宽度用默认页宽，高度正好放下两行。"""
         pages = render_pages(build_params())

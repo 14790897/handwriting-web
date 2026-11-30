@@ -496,13 +496,20 @@ AUTO_PAGE_MAX_HEIGHT = 3507
 
 
 def parse_page_dimension(value) -> Optional[int]:
-    """把表单里的宽/高解析成整数；空串与 None 都按“未提供”处理。"""
+    """把表单里的宽/高解析成整数；空串、None 与非法值都按“未提供”处理。
+
+    2026-11-30 issue #115：宽高解析现在早于分支执行，背景图路径根本不用宽高，
+    不能因为客户端顺手传了非法值就让任务失败（旧代码只在这条路径用得到宽高时才解析）。
+    """
     if value is None:
         return None
     text = str(value).strip()
     if not text:
         return None
-    return int(text)
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 # 创建一个新的白色图片，并添加间隔的线条作为背景
@@ -517,6 +524,7 @@ def create_notebook_image(
     font_size,
     isUnderlined,
     transparent=False,
+    include_last_rule=False,
 ):
     if transparent:
         # 透明导出只要笔画：纸张连同横线都不要，整张画布 alpha 为 0
@@ -529,9 +537,11 @@ def create_notebook_image(
         # todo  这个距离的原理不清楚7.15
         y = top_margin + line_spacing  # 开始的y坐标设为顶部边距加字体大小
         # bottom_margin -= line_spacing
-        while (
-            y < height - bottom_margin
-        ):  # 当y坐标小于（图片高度-底部边距）时，继续画线
+        # 2026-11-30 issue #115：自动裁切时高度正好是「行数×行距+上下边距」，
+        # 最后一行横线恰好落在 height - bottom_margin 上；严格小于会把它漏掉，
+        # 单行页甚至一条横线都没有。只有自动裁切路径打开这个开关，显式尺寸行为不变。
+        last_rule = height - bottom_margin
+        while y < last_rule or (include_last_rule and y == last_rule):
             draw.line((left_margin, y, width - right_margin, y), fill="black")
             y += line_spacing  # 每次循环，y坐标增加行间距
         # draw.line((left_margin, y, width - right_margin, y), fill="black")
@@ -956,6 +966,8 @@ def measure_text_line_counts(chunks, template, seeds):
     数页数就是行数。mapper 直接返回页面、不渲染笔画，所以这一步只做排版，很便宜。
     调用方必须把同一组 seeds 传给正式渲染 —— 排版受随机扰动影响，两次排版用不同
     随机序列时行数可能差一行，最后一行会溢出到下一页。
+    涂改功能挑“错字”用的是 handright 内部的全局 random，不在 seed 控制范围内；
+    它只影响错字宽度，而中文常用字体里各字宽度基本一致，实际不会改变行数。
     """
     counts = []
     for chunk, seed in zip(chunks, seeds):
@@ -1335,6 +1347,8 @@ async def generate_handwriting_impl(
             font_size,
             isUnderlined,
             transparent=transparent_background,
+            # 自动高度正好填满页面，最后一行横线落在 height - bottom_margin 上
+            include_last_rule=True,
         )
 
     template = create_handwriting_template(
