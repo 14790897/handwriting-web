@@ -1,3 +1,10 @@
+# [1.38.0](https://github.com/14790897/handwriting-web/compare/v1.37.0...v1.38.0) (2026-11-30)
+
+
+### Features
+
+* 无背景图且未填宽高时按文字内容自动裁切页面 ([#117](https://github.com/14790897/handwriting-web/issues/117)) ([179ea0b](https://github.com/14790897/handwriting-web/commit/179ea0bcbc11d557f487cc30f135f8ea6f975ea0)), closes [#115](https://github.com/14790897/handwriting-web/issues/115)
+
 # [1.37.0](https://github.com/14790897/handwriting-web/compare/v1.36.0...v1.37.0) (2026-11-29)
 
 
