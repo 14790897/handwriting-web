@@ -116,6 +116,8 @@ const messages = {
       transparentBackground: "Transparent background (strokes only)",
       transparentBackgroundHint:
         "Drops the paper and ruled lines so the PNG only keeps the strokes, ready to be composited onto another image. PNG export only; PDF export is unaffected.",
+      autoPageSizeHint:
+        "Leave width and height empty to crop the page to the text (default width 2481 px); longer text is paginated as usual.",
       email: "Email",
       feedback: "Feedback",
       introduce: "Introduce",
@@ -231,6 +233,7 @@ const messages = {
       transparentBackground: "透明背景（只导出文字）",
       transparentBackgroundHint:
         "去掉纸张和横线，只保留笔迹，方便叠加到其他图片上。仅对 PNG 导出生效，导出 PDF 时不生效。",
+      autoPageSizeHint: "宽度和高度都留空时，页面会按文字内容自动裁切（默认宽度 2481 像素）；内容超过一页时照常分页。",
       email: "邮箱",
       feedback: "反馈",
       introduce: "介绍",

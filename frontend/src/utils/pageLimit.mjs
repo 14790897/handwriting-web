@@ -30,14 +30,24 @@ export function pageCapacity({
   marginRight,
 }) {
   // 宽高、字号、行距为 0 没有意义，沿用原来的缺省值；边距 0 有效，必须保留
+  // 2026-11-30：2481 / 3507 必须与 backend/app.py 的 AUTO_PAGE_DEFAULT_WIDTH /
+  // AUTO_PAGE_MAX_HEIGHT 保持一致 —— 宽高留空时后端按这对值自动裁切并分页，
+  // 页数估算与 10 页截断也按它们计算，改一处要同步改另一处。
   const pageWidth = parseInt(width, 10) || 2481;
-  const pageHeight = parseInt(height, 10) || 3507;
+  const explicitHeight = parseInt(height, 10) || 0;
   const fontSizeValue = parseInt(fontSize, 10) || 20;
   const lineSpacingValue = parseInt(lineSpacing, 10) || 30;
   const top = pageMetric(marginTop, 50);
   const bottom = pageMetric(marginBottom, 50);
   const left = pageMetric(marginLeft, 50);
   const right = pageMetric(marginRight, 50);
+
+  // 高度留空时后端按内容自动裁切，且至少能放下第一行（下限 = 上边距 + 行距 + 下边距）。
+  // 页数估算也按这个下限算，否则边距很大时可用高度会变成负数，
+  // 把本来能生成的一行短文本误判成「放不下」。显式高度保持不变。
+  const pageHeight = explicitHeight
+    ? explicitHeight
+    : Math.max(3507, top + lineSpacingValue + bottom);
 
   const usableWidth = pageWidth - left - right;
   const usableHeight = pageHeight - top - bottom;

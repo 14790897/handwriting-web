@@ -107,6 +107,9 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <p v-if="!isDimensionSpecified && !isBackgroundImageSpecified" class="dimension-hint" data-testid="auto-page-size-hint">
+          {{ $t('message.autoPageSizeHint') }}
+        </p>
 
         <div class="check-container">
           <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2" v-model="isUnderlined">
@@ -399,6 +402,9 @@
             <span aria-hidden="true">&times;</span>
           </button>
         </div>
+        <p v-if="!isDimensionSpecified && !isBackgroundImageSpecified" class="dimension-hint" data-testid="auto-page-size-hint">
+          {{ $t('message.autoPageSizeHint') }}
+        </p>
 
         <input class="optionCheckbox" type="checkbox" id="optionUnderline" name="option2" value="value2"
           v-model="isUnderlined">
@@ -1827,7 +1833,18 @@ export default {
         }
       });
 
-      if (this.height < this.marginTop + this.lineSpacing + this.marginBottom && this.isDimensionSpecified) {
+      // 2026-11-30 issue #115：高度留空表示按文字内容自动裁切，不能再把空串当 0
+      // 和边距比较（那会把“只填宽度”这种合法组合拦下来）；只有真的填了高度才校验。
+      // 边距/行距可能还是输入框里的字符串，显式转数字，避免字符串拼接。
+      const heightValue =
+        this.height === null || this.height === undefined || this.height === ''
+          ? null
+          : Number(this.height);
+      const minHeight =
+        Number(normalizeMargin(this.marginTop)) +
+        Number(this.lineSpacing) +
+        Number(normalizeMargin(this.marginBottom));
+      if (heightValue !== null && heightValue < minHeight) {
         this.errorMessage = '上边距、下边距和行间距之和不能大于高度';
         this.message = '';
         this.uploadMessage = '';
@@ -2529,13 +2546,14 @@ export default {
       if ([marginTop, marginBottom, marginLeft, marginRight].some((value) => !Number.isFinite(value) || value < 0 || value > 5000)) {
         throw new WebMcpError('invalid_argument', '边距必须在 0 到 5000 之间。Margins must be between 0 and 5000.');
       }
-      if ((width === null) !== (height === null)) {
-        throw new WebMcpError('invalid_argument', 'width 和 height 必须同时提供或同时省略。Provide width and height together.');
-      }
+      // 2026-11-30 issue #115：宽高允许只填一项（缺的由后端补默认宽度或按内容算高度），
+      // 也允许都留空（自动裁切）；范围校验只作用于真正给出的那一维。
       if (fontSize > lineSpacing) {
         throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
       }
-      if (width !== null && height !== null && marginTop + lineSpacing + marginBottom > height) {
+      // 高度一旦给了就必须放得下一行；宽度是否给不影响这条判断
+      // （宽度留空时后端会补默认宽度，高度仍然原样使用）。
+      if (height !== null && marginTop + lineSpacing + marginBottom > height) {
         throw new WebMcpError('invalid_argument', '上边距 + 行距 + 下边距不能大于页面高度。Top margin + line spacing + bottom margin must not exceed height.');
       }
     },
@@ -2607,9 +2625,6 @@ export default {
         if (text.length > 10000) {
           throw new WebMcpError('text_too_long', 'text 超过 10000 字符上限，请分段生成。text exceeds the 10000 character limit; split it.');
         }
-        if ((!this.width || !this.height) && !this.backgroundImage) {
-          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
-        }
 
         this.setTextFromTool(text);
         this.ensureWithinPageLimit(text);
@@ -2618,9 +2633,6 @@ export default {
         await this.waitForGenerateCooldown(signal);
         await this.validateToolSettingsBeforeSubmit(input, signal);
         this.setTextFromTool(text);
-        if ((!this.width || !this.height) && !this.backgroundImage) {
-          throw new WebMcpError('missing_page_size', '页面宽高为空且没有背景图，请同时提供 width 和 height。Provide width and height.');
-        }
         this.ensureWithinPageLimit(text);
         throwIfAborted(signal);
 
@@ -2992,6 +3004,15 @@ export default {
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
+}
+
+/* 宽高都留空时按文字内容自动裁切页面（issue #115），提示文字弱化显示。
+   两套布局（新版三栏 / 旧版 legacy-root）共用这一条，别再收窄到 .panel-settings。 */
+.dimension-hint {
+  margin: -2px 0 8px;
+  color: #6c757d;
+  font-size: 0.78rem;
+  line-height: 1.4;
 }
 
 .panel-settings .label-container label {

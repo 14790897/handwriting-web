@@ -79,6 +79,25 @@ test.describe("生产站页数上限", () => {
     expect(estimatePageCount(truncated, page)).toBeLessThanOrEqual(MAX_PAGES);
   });
 
+  test("高度留空时按后端的最小页高估算，边距再大也不会误报放不下", async () => {
+    const { estimatePageCount, pageCapacity } = await loadPageLimit();
+    const page = {
+      width: null,
+      height: null,
+      fontSize: 20,
+      lineSpacing: 200,
+      marginTop: 2000,
+      marginBottom: 2000,
+      marginLeft: 50,
+      marginRight: 50,
+    };
+
+    // 后端自动高度下限 = 上边距 + 行距 + 下边距 = 4200；
+    // 若仍按 3507 估算，可用高度是负数，一行文字也会被误判成 Infinity 页
+    expect(pageCapacity(page).linesPerPage).toBe(1);
+    expect(estimatePageCount("A", page)).toBe(1);
+  });
+
   test("弹窗文案提到的页数和实际截断用的是同一个上限", async () => {
     const { MAX_PAGES, buildPageLimitDialog } = await loadPageLimit();
     const dialog = buildPageLimitDialog(30);

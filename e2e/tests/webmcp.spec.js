@@ -1,6 +1,6 @@
 const fs = require("fs");
 const path = require("path");
-const { test, expect, openHome } = require("./fixtures");
+const { test, expect, openHome, setNumber } = require("./fixtures");
 
 const SAMPLE_PAGE = path.join(__dirname, "..", "fixtures", "sample-page.png");
 const SAMPLE_FONT = path.join(__dirname, "..", "..", "backend", "font_assets", "云烟体.ttf");
@@ -443,24 +443,65 @@ test.describe("WebMCP 工具", () => {
     expect(result.error_code).toBe("background_image_unreadable");
   });
 
-  test("冷却期间清空页面尺寸会在提交前被拦截", async ({ page }) => {
+  test("页面宽高都清空时，WebMCP 生成按文字内容自动裁切", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);
-    await establishCooldown(page);
-
-    // 第二次调用会等冷却；等待期间清空宽高，提交前必须重新校验
-    await page.evaluate(async () => {
-      const tools = await document.modelContext.getTools();
-      const tool = tools.find((item) => item.name === "handwriting_generate");
-      window.__secondPromise = document.modelContext
-        .executeTool(tool, { text: "第二次" })
-        .then((raw) => JSON.parse(raw));
-    });
+    await setNumber(page, "font-size-input", 40);
+    await setNumber(page, "line-spacing-input", 60);
+    await setNumber(page, "margin-top-input", 20);
+    await setNumber(page, "margin-bottom-input", 20);
+    await setNumber(page, "margin-left-input", 20);
+    await setNumber(page, "margin-right-input", 20);
     await page.getByTestId("clear-dimensions-btn").click();
-    const result = await page.evaluate(() => window.__secondPromise);
 
+    const result = await callTool(page, "handwriting_generate", { text: "自动裁切" });
+    expect(result.status).toBe("success");
+    // 一行文字的高度 = 60 + 20 + 20，宽度用后端默认页宽
+    expect(result.source_width).toBe(2481);
+    expect(result.source_height).toBe(100);
+  });
+
+  test("页面只填高度且放不下一行时，set_settings 拒绝", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+
+    // 宽度留空不影响这条校验：高度本身必须容得下一行
+    const result = await callTool(page, "handwriting_set_settings", {
+      height: 100,
+      line_spacing: 200,
+      margin_top: 50,
+      margin_bottom: 50,
+    });
     expect(result.status).toBe("error");
-    expect(result.error_code).toBe("missing_page_size");
+    expect(result.error_code).toBe("invalid_argument");
+  });
+
+  test("页面只填宽度时，工具仍可改设置并生成（高度按文字内容算）", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("height-input").fill("");
+    await setNumber(page, "width-input", 400);
+    await setNumber(page, "font-size-input", 40);
+    await setNumber(page, "line-spacing-input", 60);
+    await setNumber(page, "margin-top-input", 20);
+    await setNumber(page, "margin-bottom-input", 20);
+    await setNumber(page, "margin-left-input", 20);
+    await setNumber(page, "margin-right-input", 20);
+
+    // 宽高只填一项是合法状态，set_settings 不能因为“没成对”被拒
+    const updated = await callTool(page, "handwriting_set_settings", {
+      underlined: false,
+    });
+    expect(updated.status).toBe("success");
+    expect(updated.settings.width).toBe(400);
+    expect(updated.settings.height).toBeNull();
+
+    const result = await callTool(page, "handwriting_generate", { text: "自动裁切" });
+    expect(result.status).toBe("success");
+    expect(result.source_width).toBe(400);
+    // 一行字：行距 60 + 上下边距 20 + 20
+    expect(result.source_height).toBe(100);
   });
 
   test("冷却期间把宽度改成非法值会在提交前被拦截", async ({ page }) => {
