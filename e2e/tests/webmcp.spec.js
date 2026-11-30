@@ -461,6 +461,22 @@ test.describe("WebMCP 工具", () => {
     expect(result.source_height).toBe(100);
   });
 
+  test("页面只填高度且放不下一行时，set_settings 拒绝", async ({ page }) => {
+    await openHome(page);
+    await waitForTools(page);
+    await page.getByTestId("clear-dimensions-btn").click();
+
+    // 宽度留空不影响这条校验：高度本身必须容得下一行
+    const result = await callTool(page, "handwriting_set_settings", {
+      height: 100,
+      line_spacing: 200,
+      margin_top: 50,
+      margin_bottom: 50,
+    });
+    expect(result.status).toBe("error");
+    expect(result.error_code).toBe("invalid_argument");
+  });
+
   test("页面只填宽度时，工具仍可改设置并生成（高度按文字内容算）", async ({ page }) => {
     await openHome(page);
     await waitForTools(page);

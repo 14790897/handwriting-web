@@ -2551,7 +2551,9 @@ export default {
       if (fontSize > lineSpacing) {
         throw new WebMcpError('invalid_argument', 'font_size 不能大于 line_spacing。font_size must be <= line_spacing.');
       }
-      if (width !== null && height !== null && marginTop + lineSpacing + marginBottom > height) {
+      // 高度一旦给了就必须放得下一行；宽度是否给不影响这条判断
+      // （宽度留空时后端会补默认宽度，高度仍然原样使用）。
+      if (height !== null && marginTop + lineSpacing + marginBottom > height) {
         throw new WebMcpError('invalid_argument', '上边距 + 行距 + 下边距不能大于页面高度。Top margin + line spacing + bottom margin must not exceed height.');
       }
     },
