@@ -3,7 +3,6 @@ import base64
 import itertools
 import json
 import math
-import random
 import re
 import time
 from typing import Any, Optional, Union
@@ -970,41 +969,21 @@ def measure_text_line_counts(chunks, template, seeds):
 
     2026-11-30 issue #115：把页面高度设成刚好一行时，handright 每画一行就换页，
     数页数就是行数。mapper 直接返回页面、不渲染笔画，所以这一步只做排版，很便宜。
-    正式渲染除了传同一组 seeds，还要在每次 handwrite 前用同一个 seed 重置全局
-    random —— handright 挑“错字”用的是模块级全局 RNG，不受 seed 参数控制；
-    不重置的话两次排版选中的错字不同，英文/混合文本的字宽差异会让行数差一行，
-    最后一行就溢出到下一页。用完恢复原来的全局状态，不影响其它代码。
+    调用方必须把同一组 seeds 传给正式渲染 —— 排版受随机扰动影响，两次排版用不同
+    随机序列时行数可能差一行，最后一行会溢出到下一页。
+    依赖 handrightbeta >= 8.7.1：涂改挑“错字”也走 seed 后的 rand，同一 seed
+    下两次排版连错字都一致（8.7.0 用的是全局 random，曾需要调用方自行重置）。
     """
     counts = []
-    saved_state = random.getstate()
-    try:
-        for chunk, seed in zip(chunks, seeds):
-            random.seed(seed)
-            pages = handwrite(
-                chunk,
-                template,
-                seed=seed,
-                mapper=lambda renderer, pages: pages,
-            )
-            counts.append(sum(1 for _ in pages))
-    finally:
-        random.setstate(saved_state)
+    for chunk, seed in zip(chunks, seeds):
+        pages = handwrite(
+            chunk,
+            template,
+            seed=seed,
+            mapper=lambda renderer, pages: pages,
+        )
+        counts.append(sum(1 for _ in pages))
     return counts
-
-
-def _render_pages_with_seeds(chunks, template, seeds):
-    """按页渲染，并在每页开始前用该页的 seed 重置全局 random。
-
-    重置全局 random 的原因见 measure_text_line_counts：测量与渲染必须连
-    “涂改选中的错字”都保持一致，否则行数可能差一行。
-    """
-    saved_state = random.getstate()
-    try:
-        for chunk, seed in zip(chunks, seeds):
-            random.seed(seed)
-            yield from handwrite(chunk, template, seed=seed)
-    finally:
-        random.setstate(saved_state)
 
 
 def handwrite_with_page_breaks(text, template, seeds=None):
@@ -1019,7 +998,9 @@ def handwrite_with_page_breaks(text, template, seeds=None):
         return itertools.chain.from_iterable(
             handwrite(chunk, template) for chunk in chunks
         )
-    return _render_pages_with_seeds(chunks, template, seeds)
+    return itertools.chain.from_iterable(
+        handwrite(chunk, template, seed=seed) for chunk, seed in zip(chunks, seeds)
+    )
 
 
 def handle_exceptions(f):
