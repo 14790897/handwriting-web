@@ -96,6 +96,10 @@ def _make_strict_docx(src, dst):
             b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
             b"http://purl.oclc.org/ooxml/officeDocument/relationships",
         ),
+        (
+            b"http://schemas.openxmlformats.org/officeDocument/2006/math",
+            b"http://purl.oclc.org/ooxml/officeDocument/math",
+        ),
     )
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
         for item in zin.infolist():
@@ -106,25 +110,64 @@ def _make_strict_docx(src, dst):
             zout.writestr(item, data)
 
 
-def _add_zip_part(src, dst, part_name, content, content_type, rel_id, rel_type):
-    """往 docx 包里加一个部件，并在 document.xml.rels 与 [Content_Types].xml 里登记。"""
-    target = part_name[len("word/"):] if part_name.startswith("word/") else part_name
-    rel = (
-        '<Relationship Id="%s" Type="%s" Target="%s"/></Relationships>'
-        % (rel_id, rel_type, target)
-    ).encode("utf-8")
+def _read_zip_entries(path):
+    with zipfile.ZipFile(path) as zin:
+        return {name: zin.read(name) for name in zin.namelist()}
+
+
+def _write_zip_entries(path, entries):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zout:
+        for name, data in entries.items():
+            zout.writestr(name, data)
+
+
+def _add_zip_part(
+    src,
+    dst,
+    part_name,
+    content,
+    content_type,
+    rel_id=None,
+    rel_type=None,
+    rels_path="word/_rels/document.xml.rels",
+    target=None,
+):
+    """往 docx 包里加部件：登记 Content_Types，并可选写入任意 rels 文件的关系。"""
+    if target is None:
+        target = part_name[len("word/"):] if part_name.startswith("word/") else part_name
+    relationship = None
+    if rel_id and rel_type:
+        relationship = '<Relationship Id="%s" Type="%s" Target="%s"/>' % (
+            rel_id,
+            rel_type,
+            target,
+        )
     override = (
         '<Override PartName="/%s" ContentType="%s"/></Types>'
         % (part_name, content_type)
     ).encode("utf-8")
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zout:
+        has_rels = False
         for item in zin.infolist():
             data = zin.read(item.filename)
-            if item.filename == "word/_rels/document.xml.rels":
-                data = data.replace(b"</Relationships>", rel)
+            if item.filename == rels_path and relationship:
+                has_rels = True
+                data = data.replace(
+                    b"</Relationships>",
+                    (relationship + "</Relationships>").encode("utf-8"),
+                )
             elif item.filename == "[Content_Types].xml":
                 data = data.replace(b"</Types>", override)
             zout.writestr(item, data)
+        if relationship and not has_rels:
+            zout.writestr(
+                rels_path,
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    "%s</Relationships>" % relationship
+                ).encode("utf-8"),
+            )
         zout.writestr(part_name, content)
 
 
@@ -137,6 +180,24 @@ _FOOTNOTES_REL_TYPE = (
 _ENDNOTES_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes"
 )
+_FOOTNOTES_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
+)
+_ENDNOTES_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"
+)
+_DOCX_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+_DOCX_MAIN_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+)
+
+
+def _footnotes_xml(body_xml):
+    return ("<w:footnotes %s>%s</w:footnotes>" % (nsdecls("w"), body_xml)).encode(
+        "utf-8"
+    )
 
 
 class DocxExtractTest(unittest.TestCase):
@@ -357,7 +418,7 @@ class DocxExtractTest(unittest.TestCase):
         self.assertEqual(read_docx(self._path("vml_textbox.docx")), "文本框段落\n左 右")
 
     def test_alternate_content_textbox_is_read_once(self):
-        # Word 会在 mc:AlternateContent 的 Choice 与 Fallback 里各存一份文本框
+        # 2026-12-18：Word 会在 mc:AlternateContent 的 Choice 与 Fallback 里各存一份文本框
         doc = Document()
         _append_body_xml(
             doc,
@@ -500,7 +561,7 @@ class DocxExtractTest(unittest.TestCase):
         convert.assert_called_once()
 
     def test_python_docx_structure_detection_failure_falls_back_to_pandoc(self):
-        # 比如 Strict OOXML：python-docx 0.8.11 认不出它的命名空间，pandoc 还能读
+        # 2026-12-18：比如结构探测遇到损坏 / 非标准文档失败时，pandoc 还能读
         doc = Document()
         doc.add_paragraph("正文")
         doc.save(self._path("strict_like.docx"))
@@ -576,17 +637,9 @@ class DocxExtractTest(unittest.TestCase):
 
     def test_empty_choice_textbox_falls_back_to_fallback(self):
         content = _table_xml([["回退文字", ""]])
-        empty_choice = (
-            "<w:p %s %s><w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
-            "<wp:docPr id='1' name='textbox'/><a:graphic><a:graphicData "
-            "uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>"
-            "<wps:wsp><wps:cNvSpPr txBox='1'/><wps:spPr/><wps:txbx>"
-            "<w:txbxContent><w:p/></w:txbxContent>"
-            "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline>"
-            "</w:drawing></w:r></w:p>" % (nsdecls("w"), _DRAWING_NS)
-        )
         doc = Document()
-        xml = _alternate_content_textbox(content).replace(content, empty_choice, 1)
+        # 2026-12-18：Choice 只留一个空段落（嵌套文本框不符合 Word 语义）
+        xml = _alternate_content_textbox(content).replace(content, "<w:p/>", 1)
         _append_body_xml(doc, xml)
         doc.save(self._path("empty_choice_textbox.docx"))
 
@@ -739,20 +792,32 @@ class DocxExtractTest(unittest.TestCase):
         doc.save(self._path("altchunk_docx_base.docx"))
         with open(embedded_path, "rb") as handle:
             blob = handle.read()
-        _add_zip_part(
-            self._path("altchunk_docx_base.docx"),
-            self._path("altchunk_docx.docx"),
-            "word/embedded.docx",
-            blob,
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "rIdAlt",
-            _AFCHUNK_REL_TYPE,
-        )
-
-        self.assertEqual(
-            read_docx(self._path("altchunk_docx.docx")),
-            "正文\n内嵌段落\n内嵌甲 内嵌乙",
-        )
+        for name, content_type in (
+            ("altchunk_docx.docx", _DOCX_CONTENT_TYPE),
+            ("altchunk_docx_main.docx", _DOCX_MAIN_CONTENT_TYPE),
+        ):
+            _add_zip_part(
+                self._path("altchunk_docx_base.docx"),
+                self._path(name),
+                "word/embedded.docx",
+                blob,
+                content_type,
+                "rIdAlt",
+                _AFCHUNK_REL_TYPE,
+            )
+            self.assertEqual(
+                read_docx(self._path(name)),
+                "正文\n内嵌段落\n内嵌甲 内嵌乙",
+            )
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("内嵌 docx altChunk 不应调用 pandoc"),
+        ):
+            self.assertEqual(
+                convert_docx_to_text(self._path("altchunk_docx_main.docx")),
+                "正文\n内嵌段落\n内嵌甲 内嵌乙",
+            )
 
     def test_footnote_and_endnote_text_are_appended(self):
         doc = Document()
@@ -764,7 +829,7 @@ class DocxExtractTest(unittest.TestCase):
                 % nsdecls("w")
             )
         )
-        # 同一个脚注引用两次也只应输出一遍
+        # 2026-12-18：同一个脚注引用两次也只应输出一遍
         paragraph._p.append(
             parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
         )
@@ -773,7 +838,7 @@ class DocxExtractTest(unittest.TestCase):
             "<w:footnotes %s>"
             "<w:footnote w:type='separator' w:id='-1'><w:p><w:r><w:t>分隔符</w:t></w:r>"
             "</w:p></w:footnote>"
-            "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p>"
+            "<w:footnote w:type='normal' w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p>"
             "<w:p><w:r><w:t>脚注第二段</w:t></w:r></w:p></w:footnote>"
             "</w:footnotes>" % nsdecls("w")
         ).encode("utf-8")
@@ -806,6 +871,447 @@ class DocxExtractTest(unittest.TestCase):
             app.pypandoc, "convert_file", side_effect=AssertionError("脚注文档不应调用 pandoc")
         ):
             self.assertEqual(convert_docx_to_text(self._path("notes.docx")), expected)
+
+    def test_blank_choice_row_and_cell_fall_back_to_fallback(self):
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        doc = Document()
+        xml = (
+            "<w:tbl %s %s>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc><w:p/></w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>回退行</w:t></w:r></w:p></w:tc></w:tr>"
+            "</mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<w:tr>"
+            "<w:tc><w:p><w:r><w:t>外格</w:t></w:r></w:p></w:tc>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tc><w:p/></w:tc></mc:Choice>"
+            "<mc:Fallback><w:tc><w:p><w:r><w:t>回退格</w:t></w:r></w:p></w:tc></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "</w:tr></w:tbl>"
+        ) % (nsdecls("w"), mc)
+        _append_body_xml(doc, xml)
+        doc.save(self._path("blank_choice_row.docx"))
+
+        self.assertEqual(
+            read_docx(self._path("blank_choice_row.docx")),
+            "回退行\n外格 回退格",
+        )
+
+    def test_paragraph_alternate_content_does_not_duplicate_textbox_and_fallback(self):
+        doc = Document()
+        xml = (
+            "<w:p %s %s><mc:AlternateContent>"
+            "<mc:Choice Requires='wps'>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
+            "<wp:docPr id='1' name='textbox'/><a:graphic><a:graphicData "
+            "uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>"
+            "<wps:wsp><wps:cNvSpPr txBox='1'/><wps:spPr/><wps:txbx>"
+            "<w:txbxContent><w:p><w:r><w:t>唯一内容</w:t></w:r></w:p></w:txbxContent>"
+            "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline>"
+            "</w:drawing></w:r>"
+            "</mc:Choice>"
+            "<mc:Fallback><w:r><w:t>唯一内容</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:p>" % (nsdecls("w"), _DRAWING_NS)
+        )
+        _append_body_xml(doc, xml)
+        doc.save(self._path("ac_textbox_fallback_dup.docx"))
+
+        self.assertEqual(
+            read_docx(self._path("ac_textbox_fallback_dup.docx")), "唯一内容"
+        )
+
+    def test_strict_ooxml_math_text_is_read(self):
+        doc = Document()
+        table = doc.add_table(rows=1, cols=1)
+        paragraph = table.cell(0, 0).paragraphs[0]
+        paragraph.add_run("值 ")
+        paragraph._p.append(
+            parse_xml(
+                "<m:oMath xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'>"
+                "<m:r><m:t>x+y</m:t></m:r></m:oMath>"
+            )
+        )
+        doc.save(self._path("strict_math_normal.docx"))
+        _make_strict_docx(
+            self._path("strict_math_normal.docx"),
+            self._path("strict_math.docx"),
+        )
+
+        self.assertEqual(read_docx(self._path("strict_math.docx")), "值 x+y")
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("Strict 公式表格不应调用 pandoc"),
+        ):
+            self.assertEqual(
+                convert_docx_to_text(self._path("strict_math.docx")), "值 x+y"
+            )
+
+    def test_altchunk_content_type_override_is_used(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        doc.save(self._path("chunk_override_base.docx"))
+        html = "<html><body><p>分片</p></body></html>".encode("utf-8")
+        _add_zip_part(
+            self._path("chunk_override_base.docx"),
+            self._path("chunk_override.docx"),
+            "word/import.dat",
+            html,
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        self.assertEqual(read_docx(self._path("chunk_override.docx")), "正文\n分片")
+        _make_strict_docx(
+            self._path("chunk_override.docx"),
+            self._path("chunk_override_strict.docx"),
+        )
+        self.assertEqual(
+            read_docx(self._path("chunk_override_strict.docx")), "正文\n分片"
+        )
+
+    def test_utf16_bom_text_chunk_is_decoded(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        doc.save(self._path("bom_base.docx"))
+        _add_zip_part(
+            self._path("bom_base.docx"),
+            self._path("bom_text.docx"),
+            "word/chunk.txt",
+            "AB".encode("utf-16"),
+            "text/plain",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        self.assertEqual(read_docx(self._path("bom_text.docx")), "正文\nAB")
+
+    def test_nested_html_table_keeps_outer_cell_text(self):
+        html = (
+            "<table><tr><td>A<table><tr><td>B</td></tr></table>C</td>"
+            "<td>D</td></tr></table>"
+        ).encode("utf-8")
+
+        self.assertEqual(app._html_chunk_lines(html), ["A D", "B", "C"])
+
+    def test_html_table_with_omitted_closing_tags_is_flushed(self):
+        self.assertEqual(
+            app._html_chunk_lines(b"<table><tr><td>A<td>B</table>"), ["A B"]
+        )
+        self.assertEqual(
+            app._html_chunk_lines(b"<table><tr><td>A<tr><td>B</table>"),
+            ["A", "B"],
+        )
+
+    def test_alternate_content_note_references_follow_selected_branch(self):
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        _append_body_xml(
+            doc,
+            "<mc:AlternateContent %s %s>"
+            "<mc:Choice Requires='wps'><w:p><w:r><w:t>选中正文</w:t></w:r></w:p></mc:Choice>"
+            "<mc:Fallback><w:p><w:r><w:t>回退正文</w:t>"
+            "<w:footnoteReference w:id='2'/></w:r></w:p></mc:Fallback>"
+            "</mc:AlternateContent>" % (nsdecls("w"), mc),
+        )
+        _append_body_xml(
+            doc,
+            "<mc:AlternateContent %s %s>"
+            "<mc:Choice Requires='wps'><w:p/></mc:Choice>"
+            "<mc:Fallback><w:p><w:r><w:t>回退带注</w:t>"
+            "<w:footnoteReference w:id='3'/></w:r></w:p></mc:Fallback>"
+            "</mc:AlternateContent>" % (nsdecls("w"), mc),
+        )
+        doc.save(self._path("notes_branch_base.docx"))
+        _add_zip_part(
+            self._path("notes_branch_base.docx"),
+            self._path("notes_branch.docx"),
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>不该输出</w:t></w:r></w:p></w:footnote>"
+                "<w:footnote w:id='3'><w:p><w:r><w:t>回退脚注</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+
+        self.assertEqual(
+            read_docx(self._path("notes_branch.docx")),
+            "表格\n选中正文\n回退带注\n[1] 回退脚注",
+        )
+
+    def test_embedded_docx_altchunk_includes_its_notes(self):
+        inner_base = self._path("inner_base.docx")
+        inner = Document()
+        inner.add_table(rows=1, cols=1).cell(0, 0).text = "内层表格"
+        paragraph = inner.add_paragraph("内层正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        inner.save(inner_base)
+        inner_docx = self._path("inner.docx")
+        _add_zip_part(
+            inner_base,
+            inner_docx,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>内层脚注</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+
+        host_base = self._path("host_base.docx")
+        host = Document()
+        host.add_table(rows=1, cols=1).cell(0, 0).text = "外层表格"
+        paragraph = host.add_paragraph("外层正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        _append_body_xml(host, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        host.save(host_base)
+        host_step = self._path("host_step.docx")
+        _add_zip_part(
+            host_base,
+            host_step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>外层脚注</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        host_docx = self._path("host.docx")
+        _add_zip_part(
+            host_step,
+            host_docx,
+            "word/embedded.docx",
+            Path(inner_docx).read_bytes(),
+            _DOCX_CONTENT_TYPE,
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        self.assertEqual(
+            read_docx(host_docx),
+            "外层表格\n外层正文\n内层表格\n内层正文\n[1] 内层脚注\n[1] 外层脚注",
+        )
+
+    def test_note_altchunk_uses_note_part_relationships(self):
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        paragraph = doc.add_paragraph("正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        doc.save(self._path("note_chunk_base.docx"))
+        footnotes = (
+            "<w:footnotes %s %s>"
+            "<w:footnote w:id='2'><w:p><w:r><w:t>脚注前</w:t></w:r></w:p>"
+            "<w:altChunk r:id='rIdNoteChunk'/></w:footnote>"
+            "</w:footnotes>" % (nsdecls("w"), nsdecls("r"))
+        ).encode("utf-8")
+        step = self._path("note_chunk_step.docx")
+        _add_zip_part(
+            self._path("note_chunk_base.docx"),
+            step,
+            "word/footnotes.xml",
+            footnotes,
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        _add_zip_part(
+            step,
+            self._path("note_chunk.docx"),
+            "word/note_chunk.html",
+            "<html><body><p>脚注分片</p></body></html>".encode("utf-8"),
+            "text/html",
+            "rIdNoteChunk",
+            _AFCHUNK_REL_TYPE,
+            rels_path="word/_rels/footnotes.xml.rels",
+            target="note_chunk.html",
+        )
+
+        self.assertEqual(
+            read_docx(self._path("note_chunk.docx")),
+            "表格\n正文\n[1] 脚注前\n脚注分片",
+        )
+
+    def test_main_document_and_notes_are_resolved_from_package_relationships(self):
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        paragraph = doc.add_paragraph("正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        doc.save(self._path("rel_base.docx"))
+        step = self._path("rel_step.docx")
+        _add_zip_part(
+            self._path("rel_base.docx"),
+            step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        step2 = self._path("rel_step2.docx")
+        _add_zip_part(
+            step,
+            step2,
+            "word/chunk.html",
+            "<html><body><p>分片</p></body></html>".encode("utf-8"),
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+        entries = _read_zip_entries(step2)
+        renames = {
+            "word/document.xml": "parts/main.xml",
+            "word/_rels/document.xml.rels": "parts/_rels/main.xml.rels",
+            "word/footnotes.xml": "parts/footnotes.xml",
+            "word/chunk.html": "parts/chunk.html",
+        }
+        moved = {renames.get(name, name): data for name, data in entries.items()}
+        moved["_rels/.rels"] = moved["_rels/.rels"].replace(
+            b"word/document.xml", b"parts/main.xml"
+        )
+        content_types = moved["[Content_Types].xml"]
+        for old, new in (
+            (b"/word/document.xml", b"/parts/main.xml"),
+            (b"/word/footnotes.xml", b"/parts/footnotes.xml"),
+            (b"/word/chunk.html", b"/parts/chunk.html"),
+        ):
+            content_types = content_types.replace(old, new)
+        moved["[Content_Types].xml"] = content_types
+        custom = self._path("custom_main_part.docx")
+        _write_zip_entries(custom, moved)
+
+        self.assertEqual(
+            read_docx(custom),
+            "表格\n正文\n分片\n[1] 脚注内容",
+        )
+
+    def test_altchunk_in_selected_fallback_skips_pandoc(self):
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        doc = Document()
+        _append_body_xml(
+            doc,
+            "<mc:AlternateContent %s %s>"
+            "<mc:Choice Requires='wps'><w:p/></mc:Choice>"
+            "<mc:Fallback><w:altChunk r:id='rIdAlt'/></mc:Fallback>"
+            "</mc:AlternateContent>" % (nsdecls("w", "r"), mc),
+        )
+        doc.save(self._path("fallback_chunk_base.docx"))
+        _add_zip_part(
+            self._path("fallback_chunk_base.docx"),
+            self._path("fallback_chunk.docx"),
+            "word/chunk.html",
+            "<html><body><p>回退分片</p></body></html>".encode("utf-8"),
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("Fallback 里的 altChunk 不应调用 pandoc"),
+        ):
+            self.assertEqual(
+                convert_docx_to_text(self._path("fallback_chunk.docx")), "回退分片"
+            )
+
+    def test_raw_document_xml_does_not_resolve_external_entities(self):
+        secret = Path(self.tmpdir) / "secret.txt"
+        secret.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        doc.add_paragraph("正文")
+        base = self._path("xxe_base.docx")
+        doc.save(base)
+        entries = _read_zip_entries(base)
+        doctype = (
+            '<!DOCTYPE w:document [<!ENTITY xxe SYSTEM "%s">]>' % secret.as_uri()
+        ).encode("utf-8")
+        document_xml = entries["word/document.xml"].replace(
+            b"?>", b"?>" + doctype, 1
+        )
+        document_xml = document_xml.replace(
+            "<w:t>正文</w:t>".encode("utf-8"),
+            "<w:t>正文&xxe;</w:t>".encode("utf-8"),
+        )
+        entries["word/document.xml"] = document_xml
+        xxe_path = self._path("xxe.docx")
+        _write_zip_entries(xxe_path, entries)
+
+        result = read_docx(xxe_path)
+        self.assertNotIn("TOP_SECRET_VALUE", result)
+        self.assertIn("正文", result)
+        self.assertIn("表格", result)
+
+    def test_notes_xml_does_not_resolve_external_entities(self):
+        secret = Path(self.tmpdir) / "secret_notes.txt"
+        secret.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        paragraph = doc.add_paragraph("正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("xxe_notes_base.docx")
+        doc.save(base)
+        footnotes = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<!DOCTYPE w:footnotes [<!ENTITY xxe SYSTEM "%s">]>'
+            "<w:footnotes %s><w:footnote w:id='2'>"
+            "<w:p><w:r><w:t>脚注&xxe;</w:t></w:r></w:p></w:footnote></w:footnotes>"
+            % (secret.as_uri(), nsdecls("w"))
+        ).encode("utf-8")
+        xxe_path = self._path("xxe_notes.docx")
+        _add_zip_part(
+            base,
+            xxe_path,
+            "word/footnotes.xml",
+            footnotes,
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+
+        result = read_docx(xxe_path)
+        self.assertNotIn("TOP_SECRET_VALUE", result)
+        self.assertIn("脚注", result)
+        self.assertIn("表格", result)
+
+    def test_strict_plain_docx_falls_back_when_pandoc_fails(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        doc.save(self._path("strict_plain_normal.docx"))
+        _make_strict_docx(
+            self._path("strict_plain_normal.docx"),
+            self._path("strict_plain.docx"),
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=RuntimeError("pandoc 不支持 Strict"),
+        ) as convert:
+            self.assertEqual(convert_docx_to_text(self._path("strict_plain.docx")), "正文")
+        convert.assert_called_once()
 
 
 if __name__ == "__main__":

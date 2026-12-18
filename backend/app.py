@@ -606,74 +606,101 @@ _STRICT_W_NS = "http://purl.oclc.org/ooxml/wordprocessingml/main"
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _STRICT_R_NS = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 _R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_MATH_TEXT = "{http://schemas.openxmlformats.org/officeDocument/2006/math}t"
+_STRICT_M_NS = "http://purl.oclc.org/ooxml/officeDocument/math"
+_M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+_MATH_TEXT = "{%s}t" % _M_NS
 
 
-def _docx_paragraph_text(paragraph):
-    """取 w:p 元素的文字，顺带收进超链接、修订插入与内容控件里的 run。
+def _docx_paragraph_parts(paragraph, refs=None):
+    """2026-12-18：取段落正文文字与文本框块。
 
-    2026-10-21：python-docx 0.8.11 的 paragraph.text 只认段落的直属 w:r，
-    w:hyperlink / w:ins 里的文字会被整段丢掉（一份带链接的文档会少字且不报错），
-    这里按文档顺序把它们的文字一并取出。
-    2026-12-18：w:customXml / w:moveTo 等透明包裹里的 run 也一并取；
-    删除修订（w:del / w:moveFrom）、文本框内容（另由 _docx_textbox_blocks 处理）
-    与 mc:Fallback 的兼容副本仍然排除，免得重复或多出删掉的文字。
+    顺带收进超链接、修订插入与内容控件里的 run；删除修订（w:del / w:moveFrom）、
+    注音（w:rt）与 mc:Fallback 的兼容副本排除。文本框内容（w:txbxContent）不并入
+    段落正文，而是作为块交给调用方递归提取；mc:AlternateContent 按「正文文字 +
+    文本框内容」合并后只选一个分支，避免 Choice 的文本框和 Fallback 的正文各出一份。
+    refs 不为 None 时，把选中内容里的脚注 / 尾注引用按顺序追加进去。
     """
     from docx.oxml.ns import qn
-
-    def run_text(run):
-        parts = []
-        for node in run:
-            if node.tag == qn("w:t"):
-                parts.append(node.text or "")
-            elif node.tag == qn("w:tab"):
-                parts.append(" ")
-            elif node.tag in (qn("w:br"), qn("w:cr")):
-                parts.append("\n")
-            elif node.tag == qn("w:noBreakHyphen"):
-                parts.append("-")
-        return "".join(parts)
 
     skipped = {
         qn(tag)
         for tag in (
             "w:del",
             "w:moveFrom",
-            "w:txbxContent",
             "w:sdtPr",
             "w:pPr",
             "w:rPr",
             "w:rt",
         )
     }
-    skipped.add(_MC_FALLBACK)
+    ref_tags = {
+        qn("w:footnoteReference"): "footnote",
+        qn("w:endnoteReference"): "endnote",
+    }
 
     def collect(container):
         parts = []
+        boxes = []
+        found_refs = []
+
+        def extend(result):
+            text, result_boxes, result_refs = result
+            parts.append(text)
+            boxes.extend(result_boxes)
+            found_refs.extend(result_refs)
+
         for child in container:
-            if child.tag == qn("w:r"):
-                parts.append(run_text(child))
-            elif child.tag == _MC_ALTERNATE_CONTENT:
-                # mc:Choice 与 mc:Fallback 存着同一份内容，取第一个有文字的分支
+            tag = child.tag
+            if tag in skipped:
+                continue
+            if tag == qn("w:t"):
+                parts.append(child.text or "")
+            elif tag == qn("w:tab"):
+                parts.append(" ")
+            elif tag in (qn("w:br"), qn("w:cr")):
+                parts.append("\n")
+            elif tag == qn("w:noBreakHyphen"):
+                parts.append("-")
+            elif tag == qn("w:txbxContent"):
+                boxes.append(child)
+            elif tag in ref_tags:
+                note_id = child.get(qn("w:id"))
+                if note_id is not None:
+                    found_refs.append((ref_tags[tag], note_id))
+            elif tag == _MC_ALTERNATE_CONTENT:
+                candidates = []
                 for branch in list(child):
                     if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
                         continue
-                    text = collect(branch)
-                    if text.strip():
-                        parts.append(text)
+                    candidates.append(collect(branch))
+                chosen = None
+                for candidate in candidates:
+                    text, candidate_boxes, _ = candidate
+                    if text.strip() or any(
+                        _docx_has_visible_text(box) for box in candidate_boxes
+                    ):
+                        chosen = candidate
                         break
-            elif child.tag == _MATH_TEXT:
+                if chosen is None:
+                    # 2026-12-18：两侧都没有可见文字时保留空文本框，维持段落占位的旧行为
+                    chosen = next((item for item in candidates if item[1]), None)
+                if chosen is not None:
+                    extend(chosen)
+            elif tag == _MATH_TEXT:
                 # OMML 公式文字（m:t）不在 w:r 里，但走了自有提取器时不该丢掉
                 parts.append(child.text or "")
-            elif child.tag not in skipped:
-                parts.append(collect(child))
-        return "".join(parts)
+            else:
+                extend(collect(child))
+        return "".join(parts), boxes, found_refs
 
-    return collect(paragraph)
+    text, boxes, found_refs = collect(paragraph)
+    if refs is not None:
+        refs.extend(found_refs)
+    return text, boxes
 
 
 def _docx_has_visible_text(node, skip_fallback=True):
-    """节点子树里是否有非空白正文（跳过删除修订；默认也跳过 mc:Fallback 副本）"""
+    """2026-12-18：节点子树里是否有非空白正文（跳过删除修订；默认也跳过 mc:Fallback 副本）"""
     from docx.oxml.ns import qn
 
     skipped = {qn("w:del"), qn("w:moveFrom")}
@@ -690,51 +717,26 @@ def _docx_has_visible_text(node, skip_fallback=True):
     return False
 
 
-def _docx_textbox_blocks(paragraph):
-    """按文档顺序产出段落里文本框的 w:txbxContent。
-
-    2026-12-18：Word 的文本框（DrawingML 的 wps:txbx / VML 的 v:textbox）把内容
-    放在 w:txbxContent 里，不在段落的直属 run 上；PDF 转 Word「保持版式」时表格
-    常常整个落在文本框中，只遍历段落的话一个字都读不到。
-    mc:AlternateContent 的 Choice 与 Fallback 存着同一份文本框，这里只取一侧，
-    免得文字重复输出。
-    """
+def _docx_has_supported_content(node):
+    """2026-12-18：分支里是否有会被自有提取器输出的内容（可见正文 / 表格 / altChunk）。"""
     from docx.oxml.ns import qn
 
-    def walk(node):
-        for child in node:
-            if child.tag == qn("w:txbxContent"):
-                yield child
-            elif child.tag == _MC_ALTERNATE_CONTENT:
-                candidates = [
-                    list(walk(branch))
-                    for branch in list(child)
-                    if branch.tag in (_MC_CHOICE, _MC_FALLBACK)
-                ]
-                # 优先取有可见文字的分支：空的 Choice 不能遮住有字的 Fallback；
-                # 两侧都没有文字时保留空文本框，维持段落占位的旧行为
-                chosen = next(
-                    (
-                        found
-                        for found in candidates
-                        if any(_docx_has_visible_text(box) for box in found)
-                    ),
-                    None,
-                )
-                if chosen is None:
-                    chosen = next((found for found in candidates if found), [])
-                yield from chosen
-            elif child.tag in (qn("w:del"), qn("w:moveFrom")):
-                # 删除修订里的文本框（比如被删掉的浮动文本框）不读
-                continue
-            elif child.tag != _MC_FALLBACK:
-                yield from walk(child)
-
-    yield from walk(paragraph)
+    if _docx_has_visible_text(node, skip_fallback=False):
+        return True
+    skipped = {qn("w:del"), qn("w:moveFrom")}
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current.tag in skipped:
+            continue
+        if current.tag in (qn("w:tbl"), qn("w:altChunk")):
+            return True
+        pending.extend(current)
+    return False
 
 
 def _docx_unwrapped(container, tag):
-    """按文档顺序取出 container 下的 tag 元素，内容控件等透明包裹往下拆"""
+    """2026-12-18：按文档顺序取出 container 下的 tag 元素，透明包裹往下拆。"""
     from docx.oxml.ns import qn
 
     for child in container:
@@ -748,56 +750,79 @@ def _docx_unwrapped(container, tag):
         elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
             # customXml 也可能把整行 / 整格包起来，不拆开的话表格会整块消失
             yield from _docx_unwrapped(child, tag)
+        elif child.tag in (qn("w:del"), qn("w:moveFrom")):
+            continue
         elif child.tag == _MC_ALTERNATE_CONTENT:
+            # 2026-12-18：行 / 格级别也按是否有输出选分支，空白 Choice 不能遮住有字的 Fallback
+            blank_candidates = []
+            chosen = None
             for branch in list(child):
                 if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
                     continue
                 found = list(_docx_unwrapped(branch, tag))
-                if found:
-                    yield from found
+                if not found:
+                    continue
+                if any(_docx_has_supported_content(element) for element in found):
+                    chosen = found
                     break
+                blank_candidates.append(found)
+            if chosen is None and blank_candidates:
+                chosen = blank_candidates[0]
+            if chosen:
+                yield from chosen
 
 
-def _docx_block_lines(container, lines, resolve_chunk=None):
-    """按文档顺序收集段落与表格，表格的一行输出成一行文字"""
+def _docx_trim_blank_edges(lines):
+    """2026-12-18：去掉首尾空白行并保留中间空行，一次切片代替反复 pop(0)。"""
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    if start or end < len(lines):
+        lines[:] = lines[start:end]
+
+
+def _docx_block_lines(container, lines, resolve_chunk=None, refs=None):
+    """2026-12-18：按文档顺序收集段落与表格，表格的一行输出成一行文字。"""
     from docx.oxml.ns import qn
 
     for child in container:
         if child.tag == qn("w:p"):
-            paragraph_text = _docx_paragraph_text(child)
-            textboxes = list(_docx_textbox_blocks(child))
+            paragraph_text, textboxes = _docx_paragraph_parts(child, refs)
             # 只承载文本框的段落本身是空的，别再额外输出一个空行
             if paragraph_text or not textboxes:
                 lines.append(paragraph_text)
             for textbox in textboxes:
                 textbox_lines = []
-                _docx_block_lines(textbox, textbox_lines, resolve_chunk)
+                _docx_block_lines(textbox, textbox_lines, resolve_chunk, refs)
                 # 文本框首尾的空段落只是排版占位，去掉免得把内容顶偏
-                while textbox_lines and not textbox_lines[0].strip():
-                    textbox_lines.pop(0)
-                while textbox_lines and not textbox_lines[-1].strip():
-                    textbox_lines.pop()
+                _docx_trim_blank_edges(textbox_lines)
                 lines.extend(textbox_lines)
         elif child.tag == qn("w:sdt"):
             # 块级内容控件会把段落、表格整个包进 w:sdtContent
             sdt_content = child.find(qn("w:sdtContent"))
             if sdt_content is not None:
-                _docx_block_lines(sdt_content, lines, resolve_chunk)
+                _docx_block_lines(sdt_content, lines, resolve_chunk, refs)
         elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
             # 透明容器：里面的段落 / 表格照常读；w:del / w:moveFrom 不在这里，整块跳过
-            _docx_block_lines(child, lines, resolve_chunk)
+            _docx_block_lines(child, lines, resolve_chunk, refs)
         elif child.tag == _MC_ALTERNATE_CONTENT:
             # 块级 AlternateContent 在不同版本里存不同写法，取第一个有正文的分支
             for branch in list(child):
                 if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
                     continue
                 branch_lines = []
-                _docx_block_lines(branch, branch_lines, resolve_chunk)
+                branch_refs = []
+                _docx_block_lines(branch, branch_lines, resolve_chunk, branch_refs)
                 if any(line.strip() for line in branch_lines):
                     lines.extend(branch_lines)
+                    if refs is not None:
+                        refs.extend(branch_refs)
                     break
         elif child.tag == qn("w:altChunk"):
-            # 有些报表/导出系统把正文和表格挂在外部/内嵌分片里，document.xml 只有空节点
+            # 2026-12-18：有些报表/导出系统把正文和表格挂在分片里，document.xml 只有空节点
             _docx_altchunk_lines(child, lines, resolve_chunk)
         elif child.tag == qn("w:tbl"):
             # 这里直接按 w:tc 取单元格，不用 python-docx 的 row.cells：
@@ -812,7 +837,7 @@ def _docx_block_lines(container, lines, resolve_chunk=None):
                     if v_merge is not None and v_merge.get(qn("w:val"), "continue") == "continue":
                         continue
                     cell_lines = []
-                    _docx_block_lines(tc, cell_lines, resolve_chunk)
+                    _docx_block_lines(tc, cell_lines, resolve_chunk, refs)
                     # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
                     # 再由下面按行号把各列拼起来，行不会挤成一行
                     cell_lines = [
@@ -820,10 +845,7 @@ def _docx_block_lines(container, lines, resolve_chunk=None):
                     ]
                     # 连续换行会在中间留下空行，它是列对齐的占位，不能丢；
                     # 只有首尾的空行去掉，免得单元格开头/结尾的空段落把整行推偏
-                    while cell_lines and not cell_lines[0]:
-                        cell_lines.pop(0)
-                    while cell_lines and not cell_lines[-1]:
-                        cell_lines.pop()
+                    _docx_trim_blank_edges(cell_lines)
                     cell_lines_list.append(cell_lines)
                 row_height = max((len(cell) for cell in cell_lines_list), default=0)
                 for index in range(row_height):
@@ -833,14 +855,25 @@ def _docx_block_lines(container, lines, resolve_chunk=None):
                         lines.append(" ".join(part for part in parts if part))
 
 
+def _docx_parse_xml(data):
+    """2026-12-18：解析用户上传 docx 内的 XML，关闭实体解析与外部 DTD，防 XXE。"""
+    from lxml import etree
+
+    return etree.fromstring(
+        data,
+        etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True),
+    )
+
+
 def _normalize_docx_root(root):
-    """把 Strict OOXML 的命名空间映射回 transitional，便于后续按统一标签遍历。"""
+    """2026-12-18：把 Strict OOXML 的 w / r / m 命名空间映射回 transitional。"""
     strict_w = "{%s}" % _STRICT_W_NS
     if not root.tag.startswith(strict_w):
         return False
     for prefix, target in (
         (strict_w, "{%s}" % _W_NS),
         ("{%s}" % _STRICT_R_NS, "{%s}" % _R_NS),
+        ("{%s}" % _STRICT_M_NS, "{%s}" % _M_NS),
     ):
         for element in root.iter():
             if not isinstance(element.tag, str):
@@ -853,84 +886,216 @@ def _normalize_docx_root(root):
     return True
 
 
-def _docx_part_resolver(document):
-    def resolve(rid):
-        part = document.part.related_parts.get(rid)
-        if part is None:
-            return None
-        return part.content_type, part.blob
-
-    return resolve
-
-
-def _resolve_zip_chunk(file_path, rid):
-    """Strict OOXML 走 zip 兜底时，从 zip 里解析 altChunk 分片。"""
-    import posixpath
-    import zipfile
-
-    from lxml import etree
-
-    content_types = {
-        "html": "text/html",
-        "htm": "text/html",
-        "xhtml": "application/xhtml+xml",
-        "mht": "message/rfc822",
-        "mhtml": "message/rfc822",
-        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "txt": "text/plain",
-    }
-    try:
-        with zipfile.ZipFile(file_path) as archive:
-            rels = etree.fromstring(archive.read("word/_rels/document.xml.rels"))
-            for rel in rels:
-                if rel.get("Id") != rid:
-                    continue
-                target = rel.get("Target", "")
-                if target.startswith("/"):
-                    part_path = target.lstrip("/")
-                else:
-                    part_path = posixpath.normpath(posixpath.join("word", target))
-                extension = part_path.rsplit(".", 1)[-1].lower() if "." in part_path else ""
-                return (
-                    content_types.get(extension, "application/octet-stream"),
-                    archive.read(part_path),
-                )
-    except Exception:
-        return None
-    return None
+_DOCX_CHUNK_TYPE_BY_EXT = {
+    "html": "text/html",
+    "htm": "text/html",
+    "xhtml": "application/xhtml+xml",
+    "mht": "message/rfc822",
+    "mhtml": "message/rfc822",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "txt": "text/plain",
+}
+_DOCX_EMBEDDED_DOCX_TYPES = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+)
 
 
-def _docx_open(file_path):
-    """返回 (w:body, altChunk 分片解析器)；python-docx 认不出的（如 Strict OOXML）直接读 zip。"""
-    try:
-        from docx import Document
+class _DocxPackage:
+    """2026-12-18：直接按 ZIP 与 OPC 关系文件读取 docx 包。
 
-        document = Document(file_path)
-        return document.element.body, _docx_part_resolver(document)
-    except Exception:
+    python-docx 0.8.11 会把某些内嵌 altChunk（如 content type 为
+    wordprocessingml.document.main+xml 的完整 docx）当主文档解析而直接打不开宿主，
+    这里只按关系文件找主文档、脚注/尾注和 altChunk，分片始终保持为不透明字节。
+    """
+
+    def __init__(self, source):
         import zipfile
 
-        from lxml import etree
+        self._zip = zipfile.ZipFile(source)
+        self._names = set(self._zip.namelist())
+        self._rels_cache = {}
+        try:
+            self._content_types = self._read_content_types()
+            self.main_part = self._find_main_part()
+            root = _docx_parse_xml(self.read_part(self.main_part))
+            _normalize_docx_root(root)
+            self.body = root.find("{%s}body" % _W_NS)
+            if self.body is None:
+                raise ValueError("docx 主文档缺少 w:body")
+        except Exception:
+            self._zip.close()
+            raise
 
-        with zipfile.ZipFile(file_path) as archive:
-            root = etree.fromstring(archive.read("word/document.xml"))
-        if not _normalize_docx_root(root):
-            raise
-        body = root.find("{%s}body" % _W_NS)
-        if body is None:
-            raise
-        return body, lambda rid: _resolve_zip_chunk(file_path, rid)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._zip.close()
+
+    def read_part(self, part_path):
+        return self._zip.read(part_path)
+
+    def _read_content_types(self):
+        defaults = {}
+        overrides = {}
+        if "[Content_Types].xml" not in self._names:
+            return defaults, overrides
+        try:
+            root = _docx_parse_xml(self.read_part("[Content_Types].xml"))
+        except Exception:
+            return defaults, overrides
+        for element in root.iter():
+            if not isinstance(element.tag, str):
+                continue
+            local = element.tag.rsplit("}", 1)[-1]
+            if local == "Default":
+                extension = (element.get("Extension") or "").lstrip(".").lower()
+                content_type = element.get("ContentType")
+                if extension and content_type:
+                    defaults[extension] = content_type
+            elif local == "Override":
+                part_name = element.get("PartName") or ""
+                content_type = element.get("ContentType")
+                if part_name and content_type:
+                    overrides[part_name.lstrip("/").lower()] = content_type
+        return defaults, overrides
+
+    def content_type_for(self, part_path):
+        normalized = part_path.lstrip("/")
+        declared = self._content_types[1].get(normalized.lower())
+        if declared:
+            return declared
+        extension = normalized.rsplit(".", 1)[-1].lower() if "." in normalized else ""
+        declared = self._content_types[0].get(extension)
+        if declared:
+            return declared
+        return _DOCX_CHUNK_TYPE_BY_EXT.get(extension, "application/octet-stream")
+
+    def _read_rels(self, part_path):
+        import posixpath
+
+        if part_path in self._rels_cache:
+            return self._rels_cache[part_path]
+        directory = posixpath.dirname(part_path)
+        basename = posixpath.basename(part_path)
+        if directory:
+            rels_path = posixpath.join(directory, "_rels", basename + ".rels")
+        else:
+            rels_path = posixpath.join("_rels", basename + ".rels")
+        rels = {}
+        if rels_path in self._names:
+            try:
+                root = _docx_parse_xml(self.read_part(rels_path))
+                for element in root.iter():
+                    if not isinstance(element.tag, str):
+                        continue
+                    if element.tag.rsplit("}", 1)[-1] != "Relationship":
+                        continue
+                    rid = element.get("Id")
+                    target = element.get("Target")
+                    if not rid or not target:
+                        continue
+                    if (element.get("TargetMode") or "").lower() == "external":
+                        continue
+                    if target.startswith("/"):
+                        resolved = posixpath.normpath(target.lstrip("/"))
+                    else:
+                        resolved = posixpath.normpath(posixpath.join(directory, target))
+                    rels[rid] = (element.get("Type") or "", resolved)
+            except Exception:
+                rels = {}
+        self._rels_cache[part_path] = rels
+        return rels
+
+    def _find_main_part(self):
+        import posixpath
+
+        for rel_type, target in self._read_rels("").values():
+            if rel_type.rsplit("/", 1)[-1] == "officeDocument":
+                return target
+        fallback = posixpath.join("word", "document.xml")
+        if fallback in self._names:
+            return fallback
+        raise ValueError("docx 找不到主文档部件")
+
+    def _resolve_chunk(self, source_part, rid):
+        rel = self._read_rels(source_part).get(rid)
+        if rel is None:
+            return None
+        _, target = rel
+        if target not in self._names:
+            return None
+        return self.content_type_for(target), self.read_part(target)
+
+    def resolver_for(self, source_part):
+        def resolve(rid):
+            return self._resolve_chunk(source_part, rid)
+
+        return resolve
+
+    def load_notes(self):
+        """2026-12-18：读取脚注 / 尾注部件，返回 {kind: {id: (元素, 所属部件路径)}}。"""
+        import posixpath
+
+        notes = {"footnote": {}, "endnote": {}}
+        main_dir = posixpath.dirname(self.main_part)
+        main_rels = self._read_rels(self.main_part)
+        for kind, suffix, tag in (
+            ("footnote", "footnotes", "footnote"),
+            ("endnote", "endnotes", "endnote"),
+        ):
+            part_path = None
+            for rel_type, target in main_rels.values():
+                if rel_type.rsplit("/", 1)[-1] == suffix and target in self._names:
+                    part_path = target
+                    break
+            if part_path is None:
+                conventional = posixpath.join(main_dir, suffix + ".xml")
+                if conventional in self._names:
+                    part_path = conventional
+            if part_path is None:
+                continue
+            try:
+                root = _docx_parse_xml(self.read_part(part_path))
+            except Exception:
+                continue
+            _normalize_docx_root(root)
+            for element in root:
+                if not isinstance(element.tag, str):
+                    continue
+                if element.tag != "{%s}%s" % (_W_NS, tag):
+                    continue
+                note_type = element.get("{%s}type" % _W_NS)
+                if note_type is not None and note_type != "normal":
+                    # 2026-12-18：separator / continuationSeparator 等占位注不是正文
+                    continue
+                note_id = element.get("{%s}id" % _W_NS)
+                if note_id is not None:
+                    notes[kind][note_id] = (element, part_path)
+        return notes
 
 
 def _decode_docx_chunk_text(data, charset=None):
-    candidates = [charset] if charset else []
+    """2026-12-18：解码分片文本，优先识别 Unicode BOM，再试声明的 charset 与兼容编码。"""
+    candidates = []
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        candidates.append("utf-32")
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        candidates.append("utf-16")
+    elif data.startswith(b"\xef\xbb\xbf"):
+        candidates.append("utf-8-sig")
+    if charset:
+        candidates.append(charset)
     match = re.search(rb"charset\s*=\s*[\"']?([A-Za-z0-9_\-]+)", data[:4096], re.I)
     if match:
         candidates.append(match.group(1).decode("ascii", "ignore"))
     candidates.extend(["utf-8", "gb18030"])
+    seen = set()
     for encoding in candidates:
-        if not encoding:
+        if not encoding or encoding.lower() in seen:
             continue
+        seen.add(encoding.lower())
         try:
             return data.decode(encoding)
         except (LookupError, UnicodeDecodeError):
@@ -939,81 +1104,300 @@ def _decode_docx_chunk_text(data, charset=None):
 
 
 def _html_chunk_lines(data, charset=None):
-    """把 altChunk 的 HTML 分片转成文本行：块级标签断行，表格一行输出一行。"""
+    """2026-12-18：把 altChunk 的 HTML 分片转成文本行。
+
+    先建一棵宽松的 DOM（补上省略的 </td> / </tr> / </table>），再遍历输出：
+    块级标签断行，表格一行输出一行，单元格里的嵌套表格按多行单元格对齐，不会丢外层文字。
+    """
     from html.parser import HTMLParser
 
-    block_tags = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+    void_tags = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+    ignored_tags = {"script", "style", "head", "title", "noscript"}
+    block_tags = {
+        "p",
+        "div",
+        "li",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "pre",
+        "blockquote",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "main",
+        "aside",
+        "ul",
+        "ol",
+        "dl",
+        "dt",
+        "dd",
+        "figure",
+        "figcaption",
+        "address",
+    }
+    table_part_tags = {
+        "td",
+        "th",
+        "tr",
+        "thead",
+        "tbody",
+        "tfoot",
+        "caption",
+        "colgroup",
+    }
 
-    class Parser(HTMLParser):
+    class TreeBuilder(HTMLParser):
         def __init__(self):
             super().__init__(convert_charrefs=True)
-            self.lines = []
-            self._buffer = []
-            self._row = None
-            self._cell = None
-            self._skip = 0
+            self.root = {"tag": "#root", "children": []}
+            self.stack = [self.root]
 
-        def _flush(self):
-            text = " ".join("".join(self._buffer).split())
-            if text:
-                self.lines.append(text)
-            self._buffer = []
+        def _append(self, tag):
+            node = {"tag": tag, "children": []}
+            self.stack[-1]["children"].append(node)
+            return node
+
+        def _nearest(self, tags, lower_bound=0):
+            for index in range(len(self.stack) - 1, lower_bound - 1, -1):
+                if self.stack[index]["tag"] in tags:
+                    return index
+            return -1
+
+        def _pop_to(self, index):
+            del self.stack[index:]
 
         def handle_starttag(self, tag, attrs):
             tag = tag.lower()
-            if tag in ("script", "style"):
-                self._skip += 1
+            if tag in ("td", "th"):
+                table_index = self._nearest({"table"})
+                tr_index = self._nearest({"tr"}, table_index + 1)
+                if tr_index != -1:
+                    # 2026-12-18：省略 </td> / </th> 时，新单元格开始即隐式结束上一个单元格
+                    self._pop_to(tr_index + 1)
             elif tag == "tr":
-                self._flush()
-                self._row = []
-            elif tag in ("td", "th"):
-                self._cell = []
-            elif tag == "br":
-                if self._cell is not None:
-                    self._cell.append(" ")
-                else:
-                    self._flush()
-            elif tag in block_tags and self._cell is None:
-                self._flush()
+                table_index = self._nearest({"table"})
+                tr_index = self._nearest({"tr"}, table_index + 1)
+                if tr_index != -1:
+                    self._pop_to(tr_index)
+            elif tag in ("thead", "tbody", "tfoot"):
+                table_index = self._nearest({"table"})
+                section_index = self._nearest(
+                    {"td", "th", "tr", "thead", "tbody", "tfoot"}, table_index + 1
+                )
+                if section_index != -1:
+                    self._pop_to(section_index)
+            node = self._append(tag)
+            if tag not in void_tags:
+                self.stack.append(node)
 
         def handle_endtag(self, tag):
             tag = tag.lower()
-            if tag in ("script", "style"):
-                self._skip = max(0, self._skip - 1)
-            elif tag in ("td", "th") and self._cell is not None:
-                text = " ".join("".join(self._cell).split())
-                if self._row is None:
-                    self._row = []
-                if text:
-                    self._row.append(text)
-                self._cell = None
-            elif tag == "tr" and self._row is not None:
-                if self._row:
-                    self.lines.append(" ".join(self._row))
-                self._row = None
-            elif tag in block_tags and self._cell is None:
-                self._flush()
+            if tag in void_tags:
+                return
+            if tag in ("td", "th"):
+                table_index = self._nearest({"table"})
+                cell_index = self._nearest({"td", "th"}, table_index + 1)
+                if cell_index != -1:
+                    self._pop_to(cell_index)
+                return
+            if tag == "tr":
+                table_index = self._nearest({"table"})
+                tr_index = self._nearest({"tr"}, table_index + 1)
+                if tr_index != -1:
+                    self._pop_to(tr_index)
+                return
+            if tag == "table":
+                table_index = self._nearest({"table"})
+                if table_index != -1:
+                    self._pop_to(table_index)
+                return
+            if tag in ("thead", "tbody", "tfoot"):
+                table_index = self._nearest({"table"})
+                section_index = self._nearest({tag}, table_index + 1)
+                if section_index != -1:
+                    self._pop_to(section_index)
+                return
+            for index in range(len(self.stack) - 1, 0, -1):
+                if self.stack[index]["tag"] == tag:
+                    self._pop_to(index)
+                    return
 
         def handle_data(self, data):
-            if self._skip:
-                return
-            if self._cell is not None:
-                self._cell.append(data)
+            self.stack[-1]["children"].append(data)
+
+    def has_block_child(node):
+        for child in node["children"]:
+            if isinstance(child, str):
+                continue
+            tag = child["tag"]
+            if tag in ignored_tags:
+                continue
+            if tag == "br":
+                continue
+            if tag == "table" or tag in block_tags or tag in table_part_tags:
+                return True
+            if has_block_child(child):
+                return True
+        return False
+
+    def inline_text(node):
+        parts = []
+        for child in node["children"]:
+            if isinstance(child, str):
+                parts.append(child)
+                continue
+            tag = child["tag"]
+            if tag in ignored_tags or tag == "table":
+                continue
+            if tag == "br":
+                parts.append(" ")
             else:
-                self._buffer.append(data)
+                parts.append(inline_text(child))
+        return "".join(parts)
 
-        def finish(self):
-            self.close()
-            self._flush()
+    def table_rows(node):
+        rows = []
+        for child in node["children"]:
+            if isinstance(child, str):
+                continue
+            tag = child["tag"]
+            if tag in ignored_tags or tag == "table" or tag in ("td", "th"):
+                continue
+            if tag == "tr":
+                rows.append(child)
+            else:
+                rows.extend(table_rows(child))
+        return rows
 
-    parser = Parser()
+    def table_cells(row):
+        cells = []
+        for child in row["children"]:
+            if isinstance(child, str):
+                continue
+            tag = child["tag"]
+            if tag in ("td", "th"):
+                cells.append(child)
+            elif tag not in ignored_tags and tag != "table":
+                cells.extend(table_cells(child))
+        return cells
+
+    def render_table(table):
+        lines = []
+        for row in table_rows(table):
+            cell_lines_list = [render_cell(cell) for cell in table_cells(row)]
+            row_height = max((len(cell) for cell in cell_lines_list), default=0)
+            for index in range(row_height):
+                parts = [
+                    cell[index] for cell in cell_lines_list if index < len(cell)
+                ]
+                if any(parts):
+                    lines.append(" ".join(part for part in parts if part))
+        return lines
+
+    def render_cell(cell):
+        out = []
+        buf = []
+
+        def flush():
+            text = " ".join("".join(buf).split())
+            if text:
+                out.append(text)
+            buf.clear()
+
+        def walk(node):
+            for child in node["children"]:
+                if isinstance(child, str):
+                    buf.append(child)
+                    continue
+                tag = child["tag"]
+                if tag in ignored_tags:
+                    continue
+                if tag == "br":
+                    buf.append(" ")
+                elif tag == "table":
+                    flush()
+                    out.extend(render_table(child))
+                elif tag in block_tags or tag in table_part_tags:
+                    flush()
+                    walk(child)
+                    flush()
+                elif has_block_child(child):
+                    flush()
+                    walk(child)
+                    flush()
+                else:
+                    buf.append(inline_text(child))
+
+        walk(cell)
+        flush()
+        return out
+
+    def render_blocks(root):
+        out = []
+        buf = []
+
+        def flush():
+            text = " ".join("".join(buf).split())
+            if text:
+                out.append(text)
+            buf.clear()
+
+        def walk(node):
+            for child in node["children"]:
+                if isinstance(child, str):
+                    buf.append(child)
+                    continue
+                tag = child["tag"]
+                if tag in ignored_tags:
+                    continue
+                if tag == "br":
+                    flush()
+                elif tag == "table":
+                    flush()
+                    out.extend(render_table(child))
+                elif tag in block_tags or tag in table_part_tags:
+                    flush()
+                    walk(child)
+                    flush()
+                elif has_block_child(child):
+                    flush()
+                    walk(child)
+                    flush()
+                else:
+                    buf.append(inline_text(child))
+
+        walk(root)
+        flush()
+        return out
+
+    parser = TreeBuilder()
     parser.feed(_decode_docx_chunk_text(data, charset))
-    parser.finish()
-    return parser.lines
+    parser.close()
+    return render_blocks(parser.root)
 
 
 def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
-    """读 w:altChunk 引用的分片：HTML / MHT / 内嵌 docx / 纯文本。"""
+    """2026-12-18：读 w:altChunk 引用的分片：HTML / MHT / 内嵌 docx / 纯文本。"""
     import io
     from email import message_from_bytes
 
@@ -1025,16 +1409,12 @@ def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
     content_type = (content_type or "").split(";")[0].strip().lower()
     if content_type in ("text/html", "application/xhtml+xml"):
         lines.extend(_html_chunk_lines(blob))
-    elif content_type == (
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    ):
-        from docx import Document
-
+    elif content_type in _DOCX_EMBEDDED_DOCX_TYPES:
         try:
-            embedded = Document(io.BytesIO(blob))
-        except Exception:
-            return
-        _docx_block_lines(embedded.element.body, lines, _docx_part_resolver(embedded))
+            with _DocxPackage(io.BytesIO(blob)) as embedded:
+                lines.extend(_docx_package_lines(embedded))
+        except Exception as exc:  # noqa: BLE001 单个分片损坏不应让整篇提取失败
+            logger.warning("docx 内嵌 altChunk 分片解析失败，已跳过: %s", exc)
     elif content_type in ("message/rfc822", "multipart/related"):
         message = message_from_bytes(blob)
         for part in message.walk():
@@ -1047,89 +1427,47 @@ def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
         lines.extend(_decode_docx_chunk_text(blob).splitlines())
 
 
-def _docx_load_notes(file_path):
-    """读取脚注/尾注部件：{kind: {w:id: 元素}}；没有或解析失败返回空字典。"""
-    import zipfile
-
-    from lxml import etree
-
-    notes = {"footnote": {}, "endnote": {}}
-    try:
-        with zipfile.ZipFile(file_path) as archive:
-            names = set(archive.namelist())
-            for part_name, kind, tag in (
-                ("word/footnotes.xml", "footnote", "footnote"),
-                ("word/endnotes.xml", "endnote", "endnote"),
-            ):
-                if part_name not in names:
-                    continue
-                root = etree.fromstring(archive.read(part_name))
-                _normalize_docx_root(root)
-                for element in root:
-                    if not isinstance(element.tag, str):
-                        continue
-                    if element.tag != "{%s}%s" % (_W_NS, tag):
-                        continue
-                    if element.get("{%s}type" % _W_NS):
-                        # separator / continuationSeparator 等占位注，不是正文
-                        continue
-                    note_id = element.get("{%s}id" % _W_NS)
-                    if note_id is not None:
-                        notes[kind][note_id] = element
-    except Exception:
-        return {"footnote": {}, "endnote": {}}
-    return notes
-
-
-def _docx_append_notes(body, lines, file_path):
-    """2026-12-18：走自有提取器时 pandoc 不再参与，按正文引用顺序补上脚注/尾注文字。"""
-    from docx.oxml.ns import qn
-
-    notes = _docx_load_notes(file_path)
+def _docx_append_notes(package, lines, refs):
+    """2026-12-18：按正文提取时收集到的引用顺序补上脚注 / 尾注文字。"""
+    if not refs:
+        return
+    notes = package.load_notes()
     if not notes["footnote"] and not notes["endnote"]:
         return
-    refs = {qn("w:footnoteReference"): "footnote", qn("w:endnoteReference"): "endnote"}
     counters = {"footnote": 0, "endnote": 0}
     seen = {"footnote": set(), "endnote": set()}
-    skipped = {qn("w:del"), qn("w:moveFrom")}
-
-    def walk(node):
-        for child in node:
-            if child.tag in skipped:
-                continue
-            yield child
-            yield from walk(child)
-
-    for node in walk(body):
-        kind = refs.get(node.tag)
-        if kind is None:
-            continue
-        note_id = node.get(qn("w:id"))
-        element = notes[kind].get(note_id)
-        if element is None or note_id in seen[kind]:
+    for kind, note_id in refs:
+        entry = notes[kind].get(note_id)
+        if entry is None or note_id in seen[kind]:
             continue
         seen[kind].add(note_id)
+        element, note_part = entry
         counters[kind] += 1
         note_lines = []
-        _docx_block_lines(element, note_lines)
-        while note_lines and not note_lines[0].strip():
-            note_lines.pop(0)
-        while note_lines and not note_lines[-1].strip():
-            note_lines.pop()
+        _docx_block_lines(element, note_lines, package.resolver_for(note_part))
+        _docx_trim_blank_edges(note_lines)
         if not note_lines:
             continue
         lines.append("[%d] %s" % (counters[kind], note_lines[0]))
         lines.extend(note_lines[1:])
 
 
+def _docx_package_lines(package):
+    """2026-12-18：提取一个 docx 包（含其脚注 / 尾注）的文本行。"""
+    lines = []
+    refs = []
+    _docx_block_lines(
+        package.body, lines, package.resolver_for(package.main_part), refs
+    )
+    _docx_append_notes(package, lines, refs)
+    return lines
+
+
 def read_docx(file_path):
     # 必须保留段落换行：正文里的 "---"（分页）与 ">>>"（右对齐）是按行匹配的标记，
     # 用空格拼接会把整篇压成一行，标记永远不生效，而且不会报任何错
-    body, resolve_chunk = _docx_open(file_path)
-    lines = []
-    _docx_block_lines(body, lines, resolve_chunk)
-    _docx_append_notes(body, lines, file_path)
-    return "\n".join(lines)
+    with _DocxPackage(file_path) as package:
+        return "\n".join(_docx_package_lines(package))
 
 
 import pypandoc
@@ -1164,44 +1502,69 @@ except OSError:
 #   w:fldSimple    简单域的结果文字，pandoc 直接丢
 #   w:altChunk     外部分片（HTML / 内嵌 docx）里的正文和表格，pandoc 直接丢
 def _docx_needs_own_extractor(file_path):
+    """2026-12-18：判断是否需要绕过 pandoc；mc:AlternateContent 只看会选中的分支。"""
     from docx.oxml.ns import qn
 
-    body, _ = _docx_open(file_path)
-    skipped = {qn("w:del"), qn("w:moveFrom"), _MC_FALLBACK}
-    containers = (
-        qn("w:txbxContent"),
-        qn("w:customXml"),
-        qn("w:fldSimple"),
-        _MC_ALTERNATE_CONTENT,
-    )
-    block_changes = (qn("w:ins"), qn("w:moveTo"))
     p_tag = qn("w:p")
     tbl_tag = qn("w:tbl")
     altchunk_tag = qn("w:altChunk")
+    txbx_tag = qn("w:txbxContent")
+    custom_tag = qn("w:customXml")
+    fld_tag = qn("w:fldSimple")
+    block_changes = (qn("w:ins"), qn("w:moveTo"))
+    skipped = {qn("w:del"), qn("w:moveFrom")}
 
-    def walk(node):
-        for child in node:
-            if child.tag in skipped:
-                continue
-            if child.tag in (tbl_tag, altchunk_tag):
-                return True
-            if child.tag in containers and _docx_has_visible_text(
-                child, skip_fallback=(child.tag != _MC_ALTERNATE_CONTENT)
-            ):
-                # 空的装饰文本框 / 元数据 customXml 没有正文，仍然交给 pandoc 处理，
-                # 免得白白丢掉列表符号等格式；删除修订里的文字也不算
-                return True
-            if child.tag in block_changes and (
-                next(child.iter(p_tag), None) is not None
-                or next(child.iter(tbl_tag), None) is not None
-            ):
-                # 块级修订插入/移动：pandoc 会把整段丢掉；行内 w:ins 它自己能读
-                return True
-            if walk(child):
-                return True
-        return False
+    def chosen_alternate(ac):
+        branches = [
+            branch
+            for branch in list(ac)
+            if branch.tag in (_MC_CHOICE, _MC_FALLBACK)
+        ]
+        for branch in branches:
+            if _docx_has_supported_content(branch):
+                return branch
+        return branches[0] if branches else None
 
-    return walk(body)
+    with _DocxPackage(file_path) as package:
+
+        def walk(node):
+            for child in node:
+                if child.tag in skipped:
+                    continue
+                if child.tag in (tbl_tag, altchunk_tag):
+                    return True
+                if child.tag == _MC_ALTERNATE_CONTENT:
+                    # 2026-12-18：只检查会选中的分支（如 Choice 为空、Fallback 里的 altChunk），
+                    # 未选中的兼容副本不能影响普通文档继续走 pandoc
+                    branch = chosen_alternate(child)
+                    if branch is None:
+                        continue
+                    if _docx_has_supported_content(branch):
+                        return True
+                    if walk(branch):
+                        return True
+                    continue
+                if child.tag == txbx_tag:
+                    # 2026-12-18：空的装饰文本框没有正文，仍然交给 pandoc 处理，
+                    # 免得白白丢掉列表符号等格式；删除修订里的文字也不算
+                    if _docx_has_supported_content(child):
+                        return True
+                    continue
+                if child.tag == custom_tag and _docx_has_supported_content(child):
+                    return True
+                if child.tag == fld_tag and _docx_has_supported_content(child):
+                    return True
+                if child.tag in block_changes and (
+                    next(child.iter(p_tag), None) is not None
+                    or next(child.iter(tbl_tag), None) is not None
+                ):
+                    # 2026-12-18：块级修订插入/移动 pandoc 会把整段丢掉；行内 w:ins 它自己能读
+                    return True
+                if walk(child):
+                    return True
+            return False
+
+        return walk(package.body)
 
 
 def convert_docx_to_text(docx_file_path):
@@ -1210,23 +1573,28 @@ def convert_docx_to_text(docx_file_path):
     # 这些行正好命中分页标记 _PAGE_BREAK_RE（只含 3 个以上横线的行），
     # 于是文档里有几个表格就多出几处分页，单元格之间还夹着大段对齐空格。
     # 带表格的文档改用自己的提取，逐行输出单元格文字。
-    # 2026-12-18：文本框、customXml、简单域里的文字 pandoc 也会整块丢掉，同样改走
-    # read_docx；普通文档仍然用 pandoc（保留列表符号、脚注等格式）。
+    # 2026-12-18：文本框、customXml、简单域、altChunk 里的文字 pandoc 也会整块丢掉，
+    # 同样改走 read_docx；普通文档仍然用 pandoc（保留列表符号等格式）。
     if _pandoc_available:
         try:
             needs_own_extractor = _docx_needs_own_extractor(docx_file_path)
         except Exception as exc:  # noqa: BLE001
-            # Strict OOXML 等 python-docx 0.8.11 不认的格式会在这里报错；
-            # pandoc 通常还能读，退回去让它处理，别直接 500
-            logger.warning(
-                "python-docx 无法解析 %s 的结构，改用 pandoc: %s", docx_file_path, exc
-            )
+            # 2026-12-18：结构探测失败（损坏或非标准文档等）交回 pandoc 尝试，别直接 500
+            logger.warning("无法解析 %s 的结构，改用 pandoc: %s", docx_file_path, exc)
             needs_own_extractor = False
         if not needs_own_extractor:
-            return pypandoc.convert_file(docx_file_path, 'plain')
+            try:
+                return pypandoc.convert_file(docx_file_path, 'plain')
+            except Exception as exc:  # noqa: BLE001
+                # 2026-12-18：旧版 pandoc 不支持 Strict OpenXML 等格式时会抛异常，
+                # 退回自有提取器保底读出文字（可能损失列表符号等格式）
+                logger.warning(
+                    "pandoc 转换 %s 失败，改用自有提取器: %s", docx_file_path, exc
+                )
+                return read_docx(docx_file_path)
     if not _pandoc_available:
         logger.warning(
-            "pandoc 不可用，改用 python-docx 提取 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
+            "pandoc 不可用，改用自有提取器 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
             docx_file_path,
         )
     return read_docx(docx_file_path)
