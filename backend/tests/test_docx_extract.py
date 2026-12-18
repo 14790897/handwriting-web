@@ -1,3 +1,6 @@
+import asyncio
+import io
+import json
 import shutil
 import tempfile
 import unittest
@@ -375,8 +378,9 @@ class DocxExtractTest(unittest.TestCase):
 
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("带表格时不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(convert_docx_to_text(self._path("table_only.docx")), "单元格")
+        convert.assert_not_called()
 
     def test_document_without_table_still_uses_pandoc(self):
         doc = Document()
@@ -508,11 +512,12 @@ class DocxExtractTest(unittest.TestCase):
 
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("文本框内容不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("textbox_only.docx")),
                 "文本框里的字",
             )
+        convert.assert_not_called()
 
     def test_document_with_custom_xml_skips_pandoc(self):
         doc = Document()
@@ -525,11 +530,12 @@ class DocxExtractTest(unittest.TestCase):
 
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("customXml 不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("custom_xml_only.docx")),
                 "customXml 正文",
             )
+        convert.assert_not_called()
 
     def test_document_with_simple_field_skips_pandoc(self):
         doc = Document()
@@ -544,8 +550,9 @@ class DocxExtractTest(unittest.TestCase):
 
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("简单域不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(convert_docx_to_text(self._path("field_only.docx")), "页码 3")
+        convert.assert_not_called()
 
     def test_empty_textbox_still_uses_pandoc(self):
         doc = Document()
@@ -594,11 +601,12 @@ class DocxExtractTest(unittest.TestCase):
         )
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("Strict OOXML 表格不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("strict.docx")),
                 "表格前正文\n姓名 年龄\n张三 三十\n表格后正文",
             )
+        convert.assert_not_called()
 
     def test_block_and_row_alternate_content_are_read_once(self):
         mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
@@ -629,11 +637,12 @@ class DocxExtractTest(unittest.TestCase):
             app.pypandoc,
             "convert_file",
             side_effect=AssertionError("块级 AlternateContent 不应调用 pandoc"),
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("block_alternate_content.docx")),
                 "块级 Choice\n行 Choice",
             )
+        convert.assert_not_called()
 
     def test_empty_choice_textbox_falls_back_to_fallback(self):
         content = _table_xml([["回退文字", ""]])
@@ -671,10 +680,11 @@ class DocxExtractTest(unittest.TestCase):
         doc.save(self._path("block_insertion.docx"))
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("块级 w:ins 不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("block_insertion.docx")), "整段插入"
             )
+        convert.assert_not_called()
 
         doc = Document()
         paragraph = doc.add_paragraph("前")
@@ -721,10 +731,11 @@ class DocxExtractTest(unittest.TestCase):
 
         with patch.object(app, "_pandoc_available", False), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("无 pandoc 时不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("textbox_desktop.docx")), "文本框"
             )
+        convert.assert_not_called()
 
     def test_math_text_and_non_breaking_hyphen_are_kept(self):
         doc = Document()
@@ -770,8 +781,9 @@ class DocxExtractTest(unittest.TestCase):
         self.assertEqual(read_docx(self._path("altchunk_html.docx")), expected)
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("altChunk 不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(convert_docx_to_text(self._path("altchunk_html.docx")), expected)
+        convert.assert_not_called()
         _make_strict_docx(
             self._path("altchunk_html.docx"), self._path("altchunk_html_strict.docx")
         )
@@ -813,11 +825,12 @@ class DocxExtractTest(unittest.TestCase):
             app.pypandoc,
             "convert_file",
             side_effect=AssertionError("内嵌 docx altChunk 不应调用 pandoc"),
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("altchunk_docx_main.docx")),
                 "正文\n内嵌段落\n内嵌甲 内嵌乙",
             )
+        convert.assert_not_called()
 
     def test_footnote_and_endnote_text_are_appended(self):
         doc = Document()
@@ -869,8 +882,9 @@ class DocxExtractTest(unittest.TestCase):
         self.assertEqual(read_docx(self._path("notes.docx")), expected)
         with patch.object(app, "_pandoc_available", True), patch.object(
             app.pypandoc, "convert_file", side_effect=AssertionError("脚注文档不应调用 pandoc")
-        ):
+        ) as convert:
             self.assertEqual(convert_docx_to_text(self._path("notes.docx")), expected)
+        convert.assert_not_called()
 
     def test_blank_choice_row_and_cell_fall_back_to_fallback(self):
         mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
@@ -943,10 +957,11 @@ class DocxExtractTest(unittest.TestCase):
             app.pypandoc,
             "convert_file",
             side_effect=AssertionError("Strict 公式表格不应调用 pandoc"),
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("strict_math.docx")), "值 x+y"
             )
+        convert.assert_not_called()
 
     def test_altchunk_content_type_override_is_used(self):
         doc = Document()
@@ -1181,17 +1196,20 @@ class DocxExtractTest(unittest.TestCase):
         renames = {
             "word/document.xml": "parts/main.xml",
             "word/_rels/document.xml.rels": "parts/_rels/main.xml.rels",
-            "word/footnotes.xml": "parts/footnotes.xml",
+            "word/footnotes.xml": "parts/notes/refs.xml",
             "word/chunk.html": "parts/chunk.html",
         }
         moved = {renames.get(name, name): data for name, data in entries.items()}
         moved["_rels/.rels"] = moved["_rels/.rels"].replace(
             b"word/document.xml", b"parts/main.xml"
         )
+        moved["parts/_rels/main.xml.rels"] = moved[
+            "parts/_rels/main.xml.rels"
+        ].replace(b'Target="footnotes.xml"', b'Target="notes/refs.xml"')
         content_types = moved["[Content_Types].xml"]
         for old, new in (
             (b"/word/document.xml", b"/parts/main.xml"),
-            (b"/word/footnotes.xml", b"/parts/footnotes.xml"),
+            (b"/word/footnotes.xml", b"/parts/notes/refs.xml"),
             (b"/word/chunk.html", b"/parts/chunk.html"),
         ):
             content_types = content_types.replace(old, new)
@@ -1229,10 +1247,11 @@ class DocxExtractTest(unittest.TestCase):
             app.pypandoc,
             "convert_file",
             side_effect=AssertionError("Fallback 里的 altChunk 不应调用 pandoc"),
-        ):
+        ) as convert:
             self.assertEqual(
                 convert_docx_to_text(self._path("fallback_chunk.docx")), "回退分片"
             )
+        convert.assert_not_called()
 
     def test_raw_document_xml_does_not_resolve_external_entities(self):
         secret = Path(self.tmpdir) / "secret.txt"
@@ -1312,6 +1331,378 @@ class DocxExtractTest(unittest.TestCase):
         ) as convert:
             self.assertEqual(convert_docx_to_text(self._path("strict_plain.docx")), "正文")
         convert.assert_called_once()
+
+
+    def test_alternate_content_note_ref_only_branch_is_selected(self):
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        _append_body_xml(
+            doc,
+            "<w:p %s %s><mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:r><w:footnoteReference w:id='2'/></w:r></mc:Choice>"
+            "<mc:Fallback><w:r><w:t>段落回退</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:p>" % (nsdecls("w"), mc),
+        )
+        _append_body_xml(
+            doc,
+            "<mc:AlternateContent %s %s>"
+            "<mc:Choice Requires='wps'><w:p><w:r><w:footnoteReference w:id='3'/></w:r></w:p></mc:Choice>"
+            "<mc:Fallback><w:p><w:r><w:t>块回退</w:t></w:r></w:p></mc:Fallback>"
+            "</mc:AlternateContent>" % (nsdecls("w"), mc),
+        )
+        base = self._path("note_ref_only_base.docx")
+        doc.save(base)
+        out = self._path("note_ref_only.docx")
+        _add_zip_part(
+            base,
+            out,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>段落注</w:t></w:r></w:p></w:footnote>"
+                "<w:footnote w:id='3'><w:p><w:r><w:t>块级注</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+
+        self.assertEqual(
+            read_docx(out), "表格\n\n\n[1] 段落注\n[2] 块级注"
+        )
+
+    def test_math_only_textbox_is_visible_in_alternate_content(self):
+        doc = Document()
+        math_box = (
+            "<w:p><m:oMath xmlns:m='http://schemas.openxmlformats.org/officeDocument/2006/math'>"
+            "<m:r><m:t>E=mc</m:t></m:r></m:oMath></w:p>"
+        )
+        fallback = "<w:p><w:r><w:t>回退</w:t></w:r></w:p>"
+        xml = _alternate_content_textbox(math_box)
+        index = xml.rfind(math_box)
+        xml = xml[:index] + fallback + xml[index + len(math_box):]
+        _append_body_xml(doc, xml)
+        path = self._path("math_textbox_fallback.docx")
+        doc.save(path)
+
+        self.assertEqual(read_docx(path), "E=mc")
+
+    def test_opc_part_names_are_case_insensitive(self):
+        doc = Document()
+        doc.add_table(rows=1, cols=1).cell(0, 0).text = "表格"
+        paragraph = doc.add_paragraph("正文")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        base = self._path("case_base.docx")
+        doc.save(base)
+        step = self._path("case_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        step2 = self._path("case_step2.docx")
+        _add_zip_part(
+            step,
+            step2,
+            "word/chunk.html",
+            "<html><body><p>分片</p></body></html>".encode("utf-8"),
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+        entries = _read_zip_entries(step2)
+        renames = {
+            "[Content_Types].xml": "[content_types].XML",
+            "_rels/.rels": "_RELS/.RELS",
+            "word/document.xml": "WORD/Document.XML",
+            "word/footnotes.xml": "WORD/FootNotes.XML",
+            "word/chunk.html": "WORD/Chunk.HTML",
+        }
+        moved = {renames.get(name, name): data for name, data in entries.items()}
+        out = self._path("case_parts.docx")
+        _write_zip_entries(out, moved)
+
+        expected = "表格\n正文\n分片\n[1] 脚注内容"
+        self.assertEqual(read_docx(out), expected)
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("大小写不一致的部件不应调用 pandoc"),
+        ) as convert:
+            self.assertEqual(convert_docx_to_text(out), expected)
+        convert.assert_not_called()
+
+    def test_html_table_caption_is_kept_before_rows(self):
+        html = (
+            "<table><caption>表标题</caption>"
+            "<tr><th>甲</th><th>乙</th></tr>"
+            "<tr><td>一</td><td>二</td></tr></table>"
+        ).encode("utf-8")
+
+        self.assertEqual(
+            app._html_chunk_lines(html), ["表标题", "甲 乙", "一 二"]
+        )
+
+    def test_altchunk_content_type_charset_parameter_is_used(self):
+        cases = (
+            (
+                "html",
+                "word/chunk.html",
+                "text/html; charset=utf-16-le",
+                "<html><body><p>分片</p></body></html>".encode("utf-16-le"),
+                "正文\n分片",
+            ),
+            (
+                "text",
+                "word/chunk.txt",
+                "text/plain; charset=utf-16-le",
+                "分片文本".encode("utf-16-le"),
+                "正文\n分片文本",
+            ),
+        )
+        for name, part_name, content_type, payload, expected in cases:
+            doc = Document()
+            doc.add_paragraph("正文")
+            _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+            base = self._path("charset_%s_base.docx" % name)
+            doc.save(base)
+            out = self._path("charset_%s.docx" % name)
+            _add_zip_part(
+                base,
+                out,
+                part_name,
+                payload,
+                content_type,
+                "rIdAlt",
+                _AFCHUNK_REL_TYPE,
+            )
+            self.assertEqual(read_docx(out), expected)
+
+    def test_deeply_nested_html_does_not_raise_recursion_error(self):
+        spans = (
+            "<div>" + "<span>" * 2000 + "深层文字" + "</span>" * 2000 + "</div>"
+        ).encode("utf-8")
+        self.assertEqual(app._html_chunk_lines(spans), ["深层文字"])
+
+        depth = 1200
+        nested_table = (
+            "<table><tr><td>" * depth + "深层表格" + "</td></tr></table>" * depth
+        ).encode("utf-8")
+        self.assertEqual(app._html_chunk_lines(nested_table), ["深层表格"])
+
+    def test_docx_part_size_limit_is_enforced_without_pandoc_fallback(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        base = self._path("part_limit_base.docx")
+        doc.save(base)
+        bomb = (
+            "<html><body><p>" + "A" * 200000 + "</p></body></html>"
+        ).encode("utf-8")
+        out = self._path("part_limit.docx")
+        _add_zip_part(
+            base,
+            out,
+            "word/chunk.html",
+            bomb,
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        with patch.object(app, "_DOCX_MAX_PART_BYTES", 100000), patch.object(
+            app, "_pandoc_available", True
+        ), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("体积超限不应回退 pandoc"),
+        ) as convert:
+            with self.assertRaises(app._DocxLimitError) as ctx:
+                convert_docx_to_text(out)
+        self.assertEqual(ctx.exception.status_code, 413)
+        convert.assert_not_called()
+
+    def test_docx_total_expanded_size_limit_is_enforced(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt1'/>" % nsdecls("w", "r"))
+        _append_body_xml(doc, "<w:altChunk %s r:id='rIdAlt2'/>" % nsdecls("w", "r"))
+        base = self._path("total_limit_base.docx")
+        doc.save(base)
+        step = self._path("total_limit_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/chunk1.html",
+            ("<p>" + "A" * 100000 + "</p>").encode("utf-8"),
+            "text/html",
+            "rIdAlt1",
+            _AFCHUNK_REL_TYPE,
+        )
+        out = self._path("total_limit.docx")
+        _add_zip_part(
+            step,
+            out,
+            "word/chunk2.html",
+            ("<p>" + "B" * 100000 + "</p>").encode("utf-8"),
+            "text/html",
+            "rIdAlt2",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        with patch.object(app, "_DOCX_MAX_TOTAL_BYTES", 180000):
+            with self.assertRaises(app._DocxLimitError) as ctx:
+                read_docx(out)
+        self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_embedded_docx_shares_total_read_budget(self):
+        inner = Document()
+        inner.add_paragraph("内层")
+        inner_path = self._path("budget_inner.docx")
+        inner.save(inner_path)
+        host = Document()
+        host.add_paragraph("外层")
+        _append_body_xml(host, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        host_base = self._path("budget_host_base.docx")
+        host.save(host_base)
+        host_path = self._path("budget_host.docx")
+        _add_zip_part(
+            host_base,
+            host_path,
+            "word/embedded.docx",
+            Path(inner_path).read_bytes(),
+            _DOCX_CONTENT_TYPE,
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+        self.assertEqual(read_docx(host_path), "外层\n内层")
+
+        with zipfile.ZipFile(host_path) as zf:
+            sizes = {info.filename: info.file_size for info in zf.infolist()}
+        host_total = sum(
+            sizes[name]
+            for name in (
+                "[Content_Types].xml",
+                "_rels/.rels",
+                "word/document.xml",
+                "word/_rels/document.xml.rels",
+                "word/embedded.docx",
+            )
+        )
+        with patch.object(app, "_DOCX_MAX_TOTAL_BYTES", host_total + 10):
+            with self.assertRaises(app._DocxLimitError) as ctx:
+                read_docx(host_path)
+        self.assertEqual(ctx.exception.status_code, 413)
+
+    def test_embedded_docx_nesting_depth_is_limited(self):
+        inner = Document()
+        inner.add_paragraph("内层")
+        inner_path = self._path("depth_inner.docx")
+        inner.save(inner_path)
+
+        middle = Document()
+        middle.add_paragraph("中层")
+        _append_body_xml(middle, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        middle_base = self._path("depth_middle_base.docx")
+        middle.save(middle_base)
+        middle_path = self._path("depth_middle.docx")
+        _add_zip_part(
+            middle_base,
+            middle_path,
+            "word/inner.docx",
+            Path(inner_path).read_bytes(),
+            _DOCX_CONTENT_TYPE,
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        host = Document()
+        host.add_paragraph("外层")
+        _append_body_xml(host, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        host_base = self._path("depth_host_base.docx")
+        host.save(host_base)
+        host_path = self._path("depth_host.docx")
+        _add_zip_part(
+            host_base,
+            host_path,
+            "word/middle.docx",
+            Path(middle_path).read_bytes(),
+            _DOCX_CONTENT_TYPE,
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        self.assertEqual(read_docx(host_path), "外层\n中层\n内层")
+        with patch.object(app, "_DOCX_MAX_NESTING_DEPTH", 1), patch.object(
+            app, "_pandoc_available", True
+        ), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("嵌套超限不应回退 pandoc"),
+        ) as convert:
+            with self.assertRaises(app._DocxLimitError) as ctx:
+                convert_docx_to_text(host_path)
+        self.assertEqual(ctx.exception.status_code, 400)
+        convert.assert_not_called()
+
+    def test_corrupt_embedded_docx_chunk_is_still_skipped(self):
+        host = Document()
+        host.add_paragraph("外层")
+        _append_body_xml(host, "<w:altChunk %s r:id='rIdAlt'/>" % nsdecls("w", "r"))
+        host_base = self._path("corrupt_chunk_base.docx")
+        host.save(host_base)
+        host_path = self._path("corrupt_chunk.docx")
+        _add_zip_part(
+            host_base,
+            host_path,
+            "word/broken.docx",
+            b"not a zip file",
+            _DOCX_CONTENT_TYPE,
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        self.assertEqual(read_docx(host_path), "外层")
+
+    def test_textfileprocess_returns_413_for_limit_error(self):
+        from starlette.datastructures import UploadFile
+        from starlette.requests import Request
+
+        doc = Document()
+        doc.add_paragraph("正文")
+        path = self._path("endpoint_limit.docx")
+        doc.save(path)
+        upload = UploadFile(
+            filename="limit.docx", file=io.BytesIO(Path(path).read_bytes())
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/textfileprocess",
+                "headers": [],
+                "client": ("testclient", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "query_string": b"",
+            }
+        )
+        with patch.object(app, "_pandoc_available", False), patch.object(
+            app, "_DOCX_MAX_PART_BYTES", 10
+        ):
+            response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("too large", json.loads(response.body)["error"])
+        self.assertFalse(Path("textfileprocess/limit.docx").exists())
 
 
 if __name__ == "__main__":
