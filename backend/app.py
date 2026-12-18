@@ -598,12 +598,26 @@ def create_handwriting_template(background, font, data, transparent_background):
     )
 
 
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_MC_ALTERNATE_CONTENT = "{%s}AlternateContent" % _MC_NS
+_MC_CHOICE = "{%s}Choice" % _MC_NS
+_MC_FALLBACK = "{%s}Fallback" % _MC_NS
+_STRICT_W_NS = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_STRICT_R_NS = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_MATH_TEXT = "{http://schemas.openxmlformats.org/officeDocument/2006/math}t"
+
+
 def _docx_paragraph_text(paragraph):
-    """取 w:p 元素的文字，顺带收进超链接与修订插入里的 run。
+    """取 w:p 元素的文字，顺带收进超链接、修订插入与内容控件里的 run。
 
     2026-10-21：python-docx 0.8.11 的 paragraph.text 只认段落的直属 w:r，
     w:hyperlink / w:ins 里的文字会被整段丢掉（一份带链接的文档会少字且不报错），
     这里按文档顺序把它们的文字一并取出。
+    2026-12-18：w:customXml / w:moveTo 等透明包裹里的 run 也一并取；
+    删除修订（w:del / w:moveFrom）、文本框内容（另由 _docx_textbox_blocks 处理）
+    与 mc:Fallback 的兼容副本仍然排除，免得重复或多出删掉的文字。
     """
     from docx.oxml.ns import qn
 
@@ -616,25 +630,111 @@ def _docx_paragraph_text(paragraph):
                 parts.append(" ")
             elif node.tag in (qn("w:br"), qn("w:cr")):
                 parts.append("\n")
+            elif node.tag == qn("w:noBreakHyphen"):
+                parts.append("-")
         return "".join(parts)
 
-    inline_wrappers = tuple(
-        qn(tag) for tag in ("w:hyperlink", "w:ins", "w:smartTag", "w:sdt", "w:fldSimple")
-    )
-    parts = []
-    for child in paragraph.iterchildren():
-        if child.tag == qn("w:r"):
-            parts.append(run_text(child))
-        elif child.tag in inline_wrappers:
-            # w:sdt（内容控件）与 w:fldSimple（域）把可见文字包在更深的层里，顺着取；
-            # 删除的修订文字用的是 w:delText，不会被带进来
-            for run in child.iter(qn("w:r")):
-                parts.append(run_text(run))
-    return "".join(parts)
+    skipped = {
+        qn(tag)
+        for tag in (
+            "w:del",
+            "w:moveFrom",
+            "w:txbxContent",
+            "w:sdtPr",
+            "w:pPr",
+            "w:rPr",
+            "w:rt",
+        )
+    }
+    skipped.add(_MC_FALLBACK)
+
+    def collect(container):
+        parts = []
+        for child in container:
+            if child.tag == qn("w:r"):
+                parts.append(run_text(child))
+            elif child.tag == _MC_ALTERNATE_CONTENT:
+                # mc:Choice 与 mc:Fallback 存着同一份内容，取第一个有文字的分支
+                for branch in list(child):
+                    if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
+                        continue
+                    text = collect(branch)
+                    if text.strip():
+                        parts.append(text)
+                        break
+            elif child.tag == _MATH_TEXT:
+                # OMML 公式文字（m:t）不在 w:r 里，但走了自有提取器时不该丢掉
+                parts.append(child.text or "")
+            elif child.tag not in skipped:
+                parts.append(collect(child))
+        return "".join(parts)
+
+    return collect(paragraph)
+
+
+def _docx_has_visible_text(node, skip_fallback=True):
+    """节点子树里是否有非空白正文（跳过删除修订；默认也跳过 mc:Fallback 副本）"""
+    from docx.oxml.ns import qn
+
+    skipped = {qn("w:del"), qn("w:moveFrom")}
+    if skip_fallback:
+        skipped.add(_MC_FALLBACK)
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current.tag in skipped:
+            continue
+        if current.tag == qn("w:t") and current.text and current.text.strip():
+            return True
+        pending.extend(current)
+    return False
+
+
+def _docx_textbox_blocks(paragraph):
+    """按文档顺序产出段落里文本框的 w:txbxContent。
+
+    2026-12-18：Word 的文本框（DrawingML 的 wps:txbx / VML 的 v:textbox）把内容
+    放在 w:txbxContent 里，不在段落的直属 run 上；PDF 转 Word「保持版式」时表格
+    常常整个落在文本框中，只遍历段落的话一个字都读不到。
+    mc:AlternateContent 的 Choice 与 Fallback 存着同一份文本框，这里只取一侧，
+    免得文字重复输出。
+    """
+    from docx.oxml.ns import qn
+
+    def walk(node):
+        for child in node:
+            if child.tag == qn("w:txbxContent"):
+                yield child
+            elif child.tag == _MC_ALTERNATE_CONTENT:
+                candidates = [
+                    list(walk(branch))
+                    for branch in list(child)
+                    if branch.tag in (_MC_CHOICE, _MC_FALLBACK)
+                ]
+                # 优先取有可见文字的分支：空的 Choice 不能遮住有字的 Fallback；
+                # 两侧都没有文字时保留空文本框，维持段落占位的旧行为
+                chosen = next(
+                    (
+                        found
+                        for found in candidates
+                        if any(_docx_has_visible_text(box) for box in found)
+                    ),
+                    None,
+                )
+                if chosen is None:
+                    chosen = next((found for found in candidates if found), [])
+                yield from chosen
+            elif child.tag in (qn("w:del"), qn("w:moveFrom")):
+                # 删除修订里的文本框（比如被删掉的浮动文本框）不读
+                continue
+            elif child.tag != _MC_FALLBACK:
+                yield from walk(child)
+
+    yield from walk(paragraph)
 
 
 def _docx_unwrapped(container, tag):
-    """按文档顺序取出 container 下的 tag 元素，内容控件包着的往下拆一层"""
+    """按文档顺序取出 container 下的 tag 元素，内容控件等透明包裹往下拆"""
     from docx.oxml.ns import qn
 
     for child in container:
@@ -645,20 +745,60 @@ def _docx_unwrapped(container, tag):
             sdt_content = child.find(qn("w:sdtContent"))
             if sdt_content is not None:
                 yield from _docx_unwrapped(sdt_content, tag)
+        elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
+            # customXml 也可能把整行 / 整格包起来，不拆开的话表格会整块消失
+            yield from _docx_unwrapped(child, tag)
+        elif child.tag == _MC_ALTERNATE_CONTENT:
+            for branch in list(child):
+                if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
+                    continue
+                found = list(_docx_unwrapped(branch, tag))
+                if found:
+                    yield from found
+                    break
 
 
-def _docx_block_lines(container, lines):
+def _docx_block_lines(container, lines, resolve_chunk=None):
     """按文档顺序收集段落与表格，表格的一行输出成一行文字"""
     from docx.oxml.ns import qn
 
     for child in container:
         if child.tag == qn("w:p"):
-            lines.append(_docx_paragraph_text(child))
+            paragraph_text = _docx_paragraph_text(child)
+            textboxes = list(_docx_textbox_blocks(child))
+            # 只承载文本框的段落本身是空的，别再额外输出一个空行
+            if paragraph_text or not textboxes:
+                lines.append(paragraph_text)
+            for textbox in textboxes:
+                textbox_lines = []
+                _docx_block_lines(textbox, textbox_lines, resolve_chunk)
+                # 文本框首尾的空段落只是排版占位，去掉免得把内容顶偏
+                while textbox_lines and not textbox_lines[0].strip():
+                    textbox_lines.pop(0)
+                while textbox_lines and not textbox_lines[-1].strip():
+                    textbox_lines.pop()
+                lines.extend(textbox_lines)
         elif child.tag == qn("w:sdt"):
             # 块级内容控件会把段落、表格整个包进 w:sdtContent
             sdt_content = child.find(qn("w:sdtContent"))
             if sdt_content is not None:
-                _docx_block_lines(sdt_content, lines)
+                _docx_block_lines(sdt_content, lines, resolve_chunk)
+        elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
+            # 透明容器：里面的段落 / 表格照常读；w:del / w:moveFrom 不在这里，整块跳过
+            _docx_block_lines(child, lines, resolve_chunk)
+        elif child.tag == _MC_ALTERNATE_CONTENT:
+            # 块级 AlternateContent 在不同版本里存不同写法，取第一个有正文的分支
+            for branch in list(child):
+                if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
+                    continue
+                branch_lines = []
+                _docx_block_lines(branch, branch_lines, resolve_chunk)
+                if any(line.strip() for line in branch_lines):
+                    lines.extend(branch_lines)
+                    break
+        elif child.tag == qn("w:altChunk"):
+            # 有些报表/导出系统把正文和表格挂在外部/内嵌分片里，document.xml 只有空节点
+            _docx_altchunk_lines(child, lines, resolve_chunk)
         elif child.tag == qn("w:tbl"):
             # 这里直接按 w:tc 取单元格，不用 python-docx 的 row.cells：
             # 它会把横向合并的格子重复返回，而竖向合并的续格带着空文字也照样返回
@@ -672,7 +812,7 @@ def _docx_block_lines(container, lines):
                     if v_merge is not None and v_merge.get(qn("w:val"), "continue") == "continue":
                         continue
                     cell_lines = []
-                    _docx_block_lines(tc, cell_lines)
+                    _docx_block_lines(tc, cell_lines, resolve_chunk)
                     # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
                     # 再由下面按行号把各列拼起来，行不会挤成一行
                     cell_lines = [
@@ -693,14 +833,302 @@ def _docx_block_lines(container, lines):
                         lines.append(" ".join(part for part in parts if part))
 
 
-def read_docx(file_path):
-    from docx import Document
+def _normalize_docx_root(root):
+    """把 Strict OOXML 的命名空间映射回 transitional，便于后续按统一标签遍历。"""
+    strict_w = "{%s}" % _STRICT_W_NS
+    if not root.tag.startswith(strict_w):
+        return False
+    for prefix, target in (
+        (strict_w, "{%s}" % _W_NS),
+        ("{%s}" % _STRICT_R_NS, "{%s}" % _R_NS),
+    ):
+        for element in root.iter():
+            if not isinstance(element.tag, str):
+                continue
+            if element.tag.startswith(prefix):
+                element.tag = target + element.tag[len(prefix):]
+            for name in list(element.attrib):
+                if name.startswith(prefix):
+                    element.attrib[target + name[len(prefix):]] = element.attrib.pop(name)
+    return True
 
-    document = Document(file_path)
+
+def _docx_part_resolver(document):
+    def resolve(rid):
+        part = document.part.related_parts.get(rid)
+        if part is None:
+            return None
+        return part.content_type, part.blob
+
+    return resolve
+
+
+def _resolve_zip_chunk(file_path, rid):
+    """Strict OOXML 走 zip 兜底时，从 zip 里解析 altChunk 分片。"""
+    import posixpath
+    import zipfile
+
+    from lxml import etree
+
+    content_types = {
+        "html": "text/html",
+        "htm": "text/html",
+        "xhtml": "application/xhtml+xml",
+        "mht": "message/rfc822",
+        "mhtml": "message/rfc822",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "txt": "text/plain",
+    }
+    try:
+        with zipfile.ZipFile(file_path) as archive:
+            rels = etree.fromstring(archive.read("word/_rels/document.xml.rels"))
+            for rel in rels:
+                if rel.get("Id") != rid:
+                    continue
+                target = rel.get("Target", "")
+                if target.startswith("/"):
+                    part_path = target.lstrip("/")
+                else:
+                    part_path = posixpath.normpath(posixpath.join("word", target))
+                extension = part_path.rsplit(".", 1)[-1].lower() if "." in part_path else ""
+                return (
+                    content_types.get(extension, "application/octet-stream"),
+                    archive.read(part_path),
+                )
+    except Exception:
+        return None
+    return None
+
+
+def _docx_open(file_path):
+    """返回 (w:body, altChunk 分片解析器)；python-docx 认不出的（如 Strict OOXML）直接读 zip。"""
+    try:
+        from docx import Document
+
+        document = Document(file_path)
+        return document.element.body, _docx_part_resolver(document)
+    except Exception:
+        import zipfile
+
+        from lxml import etree
+
+        with zipfile.ZipFile(file_path) as archive:
+            root = etree.fromstring(archive.read("word/document.xml"))
+        if not _normalize_docx_root(root):
+            raise
+        body = root.find("{%s}body" % _W_NS)
+        if body is None:
+            raise
+        return body, lambda rid: _resolve_zip_chunk(file_path, rid)
+
+
+def _decode_docx_chunk_text(data, charset=None):
+    candidates = [charset] if charset else []
+    match = re.search(rb"charset\s*=\s*[\"']?([A-Za-z0-9_\-]+)", data[:4096], re.I)
+    if match:
+        candidates.append(match.group(1).decode("ascii", "ignore"))
+    candidates.extend(["utf-8", "gb18030"])
+    for encoding in candidates:
+        if not encoding:
+            continue
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="ignore")
+
+
+def _html_chunk_lines(data, charset=None):
+    """把 altChunk 的 HTML 分片转成文本行：块级标签断行，表格一行输出一行。"""
+    from html.parser import HTMLParser
+
+    block_tags = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.lines = []
+            self._buffer = []
+            self._row = None
+            self._cell = None
+            self._skip = 0
+
+        def _flush(self):
+            text = " ".join("".join(self._buffer).split())
+            if text:
+                self.lines.append(text)
+            self._buffer = []
+
+        def handle_starttag(self, tag, attrs):
+            tag = tag.lower()
+            if tag in ("script", "style"):
+                self._skip += 1
+            elif tag == "tr":
+                self._flush()
+                self._row = []
+            elif tag in ("td", "th"):
+                self._cell = []
+            elif tag == "br":
+                if self._cell is not None:
+                    self._cell.append(" ")
+                else:
+                    self._flush()
+            elif tag in block_tags and self._cell is None:
+                self._flush()
+
+        def handle_endtag(self, tag):
+            tag = tag.lower()
+            if tag in ("script", "style"):
+                self._skip = max(0, self._skip - 1)
+            elif tag in ("td", "th") and self._cell is not None:
+                text = " ".join("".join(self._cell).split())
+                if self._row is None:
+                    self._row = []
+                if text:
+                    self._row.append(text)
+                self._cell = None
+            elif tag == "tr" and self._row is not None:
+                if self._row:
+                    self.lines.append(" ".join(self._row))
+                self._row = None
+            elif tag in block_tags and self._cell is None:
+                self._flush()
+
+        def handle_data(self, data):
+            if self._skip:
+                return
+            if self._cell is not None:
+                self._cell.append(data)
+            else:
+                self._buffer.append(data)
+
+        def finish(self):
+            self.close()
+            self._flush()
+
+    parser = Parser()
+    parser.feed(_decode_docx_chunk_text(data, charset))
+    parser.finish()
+    return parser.lines
+
+
+def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
+    """读 w:altChunk 引用的分片：HTML / MHT / 内嵌 docx / 纯文本。"""
+    import io
+    from email import message_from_bytes
+
+    rid = alt_chunk.get("{%s}id" % _R_NS)
+    chunk = resolve_chunk(rid) if rid and resolve_chunk else None
+    if not chunk:
+        return
+    content_type, blob = chunk
+    content_type = (content_type or "").split(";")[0].strip().lower()
+    if content_type in ("text/html", "application/xhtml+xml"):
+        lines.extend(_html_chunk_lines(blob))
+    elif content_type == (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    ):
+        from docx import Document
+
+        try:
+            embedded = Document(io.BytesIO(blob))
+        except Exception:
+            return
+        _docx_block_lines(embedded.element.body, lines, _docx_part_resolver(embedded))
+    elif content_type in ("message/rfc822", "multipart/related"):
+        message = message_from_bytes(blob)
+        for part in message.walk():
+            if part.get_content_type() != "text/html":
+                continue
+            payload = part.get_payload(decode=True) or b""
+            lines.extend(_html_chunk_lines(payload, part.get_content_charset()))
+            return
+    elif content_type.startswith("text/plain"):
+        lines.extend(_decode_docx_chunk_text(blob).splitlines())
+
+
+def _docx_load_notes(file_path):
+    """读取脚注/尾注部件：{kind: {w:id: 元素}}；没有或解析失败返回空字典。"""
+    import zipfile
+
+    from lxml import etree
+
+    notes = {"footnote": {}, "endnote": {}}
+    try:
+        with zipfile.ZipFile(file_path) as archive:
+            names = set(archive.namelist())
+            for part_name, kind, tag in (
+                ("word/footnotes.xml", "footnote", "footnote"),
+                ("word/endnotes.xml", "endnote", "endnote"),
+            ):
+                if part_name not in names:
+                    continue
+                root = etree.fromstring(archive.read(part_name))
+                _normalize_docx_root(root)
+                for element in root:
+                    if not isinstance(element.tag, str):
+                        continue
+                    if element.tag != "{%s}%s" % (_W_NS, tag):
+                        continue
+                    if element.get("{%s}type" % _W_NS):
+                        # separator / continuationSeparator 等占位注，不是正文
+                        continue
+                    note_id = element.get("{%s}id" % _W_NS)
+                    if note_id is not None:
+                        notes[kind][note_id] = element
+    except Exception:
+        return {"footnote": {}, "endnote": {}}
+    return notes
+
+
+def _docx_append_notes(body, lines, file_path):
+    """2026-12-18：走自有提取器时 pandoc 不再参与，按正文引用顺序补上脚注/尾注文字。"""
+    from docx.oxml.ns import qn
+
+    notes = _docx_load_notes(file_path)
+    if not notes["footnote"] and not notes["endnote"]:
+        return
+    refs = {qn("w:footnoteReference"): "footnote", qn("w:endnoteReference"): "endnote"}
+    counters = {"footnote": 0, "endnote": 0}
+    seen = {"footnote": set(), "endnote": set()}
+    skipped = {qn("w:del"), qn("w:moveFrom")}
+
+    def walk(node):
+        for child in node:
+            if child.tag in skipped:
+                continue
+            yield child
+            yield from walk(child)
+
+    for node in walk(body):
+        kind = refs.get(node.tag)
+        if kind is None:
+            continue
+        note_id = node.get(qn("w:id"))
+        element = notes[kind].get(note_id)
+        if element is None or note_id in seen[kind]:
+            continue
+        seen[kind].add(note_id)
+        counters[kind] += 1
+        note_lines = []
+        _docx_block_lines(element, note_lines)
+        while note_lines and not note_lines[0].strip():
+            note_lines.pop(0)
+        while note_lines and not note_lines[-1].strip():
+            note_lines.pop()
+        if not note_lines:
+            continue
+        lines.append("[%d] %s" % (counters[kind], note_lines[0]))
+        lines.extend(note_lines[1:])
+
+
+def read_docx(file_path):
     # 必须保留段落换行：正文里的 "---"（分页）与 ">>>"（右对齐）是按行匹配的标记，
     # 用空格拼接会把整篇压成一行，标记永远不生效，而且不会报任何错
+    body, resolve_chunk = _docx_open(file_path)
     lines = []
-    _docx_block_lines(document.element.body, lines)
+    _docx_block_lines(body, lines, resolve_chunk)
+    _docx_append_notes(body, lines, file_path)
     return "\n".join(lines)
 
 
@@ -729,11 +1157,51 @@ except OSError:
             print(f"Pandoc download failed: {exc}. Falling back to python-docx.")
 
 
-def _docx_has_table(file_path):
-    from docx import Document
+# pandoc 的 plain writer 读不到（或者会画坏）下面这些结构里的文字，命中就走 read_docx：
+#   w:tbl          表格会被画成一行行横线，正好撞上 "---" 分页标记
+#   w:txbxContent  文本框（PDF 转 Word 保持版式时表格常整个在这里），pandoc 直接丢
+#   w:customXml    customXml 包裹的段落 / 表格 / run，pandoc 直接丢
+#   w:fldSimple    简单域的结果文字，pandoc 直接丢
+#   w:altChunk     外部分片（HTML / 内嵌 docx）里的正文和表格，pandoc 直接丢
+def _docx_needs_own_extractor(file_path):
     from docx.oxml.ns import qn
 
-    return next(Document(file_path).element.body.iter(qn("w:tbl")), None) is not None
+    body, _ = _docx_open(file_path)
+    skipped = {qn("w:del"), qn("w:moveFrom"), _MC_FALLBACK}
+    containers = (
+        qn("w:txbxContent"),
+        qn("w:customXml"),
+        qn("w:fldSimple"),
+        _MC_ALTERNATE_CONTENT,
+    )
+    block_changes = (qn("w:ins"), qn("w:moveTo"))
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    altchunk_tag = qn("w:altChunk")
+
+    def walk(node):
+        for child in node:
+            if child.tag in skipped:
+                continue
+            if child.tag in (tbl_tag, altchunk_tag):
+                return True
+            if child.tag in containers and _docx_has_visible_text(
+                child, skip_fallback=(child.tag != _MC_ALTERNATE_CONTENT)
+            ):
+                # 空的装饰文本框 / 元数据 customXml 没有正文，仍然交给 pandoc 处理，
+                # 免得白白丢掉列表符号等格式；删除修订里的文字也不算
+                return True
+            if child.tag in block_changes and (
+                next(child.iter(p_tag), None) is not None
+                or next(child.iter(tbl_tag), None) is not None
+            ):
+                # 块级修订插入/移动：pandoc 会把整段丢掉；行内 w:ins 它自己能读
+                return True
+            if walk(child):
+                return True
+        return False
+
+    return walk(body)
 
 
 def convert_docx_to_text(docx_file_path):
@@ -742,8 +1210,20 @@ def convert_docx_to_text(docx_file_path):
     # 这些行正好命中分页标记 _PAGE_BREAK_RE（只含 3 个以上横线的行），
     # 于是文档里有几个表格就多出几处分页，单元格之间还夹着大段对齐空格。
     # 带表格的文档改用自己的提取，逐行输出单元格文字。
-    if _pandoc_available and not _docx_has_table(docx_file_path):
-        return pypandoc.convert_file(docx_file_path, 'plain')
+    # 2026-12-18：文本框、customXml、简单域里的文字 pandoc 也会整块丢掉，同样改走
+    # read_docx；普通文档仍然用 pandoc（保留列表符号、脚注等格式）。
+    if _pandoc_available:
+        try:
+            needs_own_extractor = _docx_needs_own_extractor(docx_file_path)
+        except Exception as exc:  # noqa: BLE001
+            # Strict OOXML 等 python-docx 0.8.11 不认的格式会在这里报错；
+            # pandoc 通常还能读，退回去让它处理，别直接 500
+            logger.warning(
+                "python-docx 无法解析 %s 的结构，改用 pandoc: %s", docx_file_path, exc
+            )
+            needs_own_extractor = False
+        if not needs_own_extractor:
+            return pypandoc.convert_file(docx_file_path, 'plain')
     if not _pandoc_available:
         logger.warning(
             "pandoc 不可用，改用 python-docx 提取 %s（保留段落换行与表格文字，列表符号等格式会丢失）",

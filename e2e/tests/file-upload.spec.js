@@ -25,4 +25,17 @@ test.describe("文本文件上传", () => {
     );
     await expect(page.getByTestId("text-file-name")).toHaveText("sample-table.docx");
   });
+
+  test("上传文本框里的表格 docx 时文字也能读出来且不重复", async ({ page }) => {
+    await openHome(page);
+
+    await page
+      .getByTestId("text-file-input")
+      .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-textbox-table.docx"));
+
+    await expect(page.getByTestId("text-input")).toHaveValue(
+      "表格前正文\n姓名 年龄\n张三 三十\n表格后正文"
+    );
+    await expect(page.getByTestId("text-file-name")).toHaveText("sample-textbox-table.docx");
+  });
 });
