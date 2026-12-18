@@ -4,20 +4,59 @@ import shutil
 import os
 import threading
 
-def clear_temp_dir():
-    # 2026-12-18：同时清理上传接口的临时目录，删除失败的上传文件留给这里重试
-    for temp_dir in ('./temp', './textfileprocess'):
-        if not os.path.exists(temp_dir):
+# 2026-12-18：完成的上传请求立即删除失败时写这个后缀的标记，定时清理只删带标记的文件，
+# 避免误删正在处理的活跃上传；删除仍失败时标记保留，下次零点继续重试。
+DEFERRED_UPLOAD_MARKER_SUFFIX = ".cleanup"
+
+
+def defer_upload_cleanup(file_path):
+    marker_path = file_path + DEFERRED_UPLOAD_MARKER_SUFFIX
+    with open(marker_path, "w", encoding="utf-8") as marker:
+        marker.write("pending\n")
+
+
+def _delete_path(file_path):
+    if os.path.isfile(file_path) or os.path.islink(file_path):
+        os.unlink(file_path)
+    elif os.path.isdir(file_path):
+        shutil.rmtree(file_path)
+
+
+def _cleanup_released_uploads():
+    upload_dir = './textfileprocess'
+    if not os.path.isdir(upload_dir):
+        return
+    suffix = DEFERRED_UPLOAD_MARKER_SUFFIX
+    for filename in os.listdir(upload_dir):
+        if not filename.endswith(suffix):
             continue
+        marker_path = os.path.join(upload_dir, filename)
+        target_name = filename[:-len(suffix)]
+        if target_name in ('', '.', '..'):
+            try:
+                os.unlink(marker_path)
+            except Exception as e:
+                print(f'Failed to delete {marker_path}. Reason: {e}')
+            continue
+        target_path = os.path.join(upload_dir, target_name)
+        try:
+            _delete_path(target_path)
+            os.unlink(marker_path)
+        except Exception as e:
+            print(f'Failed to delete {target_path}. Reason: {e}')
+
+
+def clear_temp_dir():
+    # 2026-12-18：./temp 仍整体清理；./textfileprocess 只清理已释放上传的标记文件
+    temp_dir = './temp'
+    if os.path.exists(temp_dir):
         for filename in os.listdir(temp_dir):
             file_path = os.path.join(temp_dir, filename)
             try:
-                if os.path.isfile(file_path) or os.path.islink(file_path):
-                    os.unlink(file_path)
-                elif os.path.isdir(file_path):
-                    shutil.rmtree(file_path)
+                _delete_path(file_path)
             except Exception as e:
                 print(f'Failed to delete {file_path}. Reason: {e}')
+    _cleanup_released_uploads()
 
 # 安排清理任务每天零点执行
 schedule.every().day.at("00:00").do(clear_temp_dir)
@@ -27,7 +66,7 @@ def run_schedule():
     while True:
         schedule.run_pending()
         time.sleep(1000)
-        
+
 def start_schedule_thread():
     # 创建一个新的线程来运行清理任务的计划
     schedule_thread = threading.Thread(target=run_schedule)

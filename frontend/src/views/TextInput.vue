@@ -60,7 +60,6 @@ export default {
         uploadFile(e) {
             let file = e.target.files[0];
             if (!file) return;
-            this.$emit('manual-input');
 
             let formData = new FormData();
 
@@ -75,17 +74,21 @@ export default {
                 }
             })
                 .then(response => {
-                    // 上传被接受后才更新并持久化文件名，避免失败时文件名与旧正文错配
+                    // 2026-12-18：上传被接受后才更新并持久化文件名，避免失败时文件名与旧正文错配
                     this.selectedTextFileName = file.name;
                     localStorage.setItem('selectedTextFileName', JSON.stringify(this.selectedTextFileName));
                     this.text = response.data.text;
                     //通知HomeView更新text 7.3, 但是如果直接输入文字，这里不会通知父组件7.4
                     this.$emit('childEvent', this.text);
+                    // 2026-12-18：上传被接受后才清空书信排版撤销备份，失败的上传不改动现有状态
+                    this.$emit('manual-input');
                     // 使用与 HomeView 一致的键名存储
                     localStorage.setItem('text', JSON.stringify(this.text));
                     // 切换新旧版布局会重建本组件：上传途中被重建时上面的 $emit 会被 Vue 丢弃
-                    //（实例已卸载），所以再广播一次，让 HomeView 把结果交给当前活着的输入框
-                    window.dispatchEvent(new CustomEvent('handwriting-text-loaded', { detail: this.text }));
+                    //（实例已卸载），所以再广播一次，把新正文和新文件名一起交给当前活着的输入框
+                    window.dispatchEvent(new CustomEvent('handwriting-text-loaded', {
+                        detail: { text: this.text, fileName: this.selectedTextFileName }
+                    }));
                     this.isLoading = false;
                 })
                 .catch(error => {

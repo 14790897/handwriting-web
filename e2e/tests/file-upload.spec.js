@@ -39,7 +39,7 @@ test.describe("文本文件上传", () => {
     await expect(page.getByTestId("text-file-name")).toHaveText("sample-textbox-table.docx");
   });
 
-  test("上传被拒绝时不显示失败文件名且保留旧正文", async ({ page }) => {
+  test("上传被拒绝时不显示失败文件名，保留旧正文与撤销状态", async ({ page }) => {
     await openHome(page);
 
     await page
@@ -47,6 +47,15 @@ test.describe("文本文件上传", () => {
       .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-letter.txt"));
     await expect(page.getByTestId("text-input")).toHaveValue(/这是一份用于端到端测试的文本文件。/);
     await expect(page.getByTestId("text-file-name")).toHaveText("sample-letter.txt");
+
+    await page.getByTestId("letter-format-btn").click();
+    await expect(page.getByTestId("letter-dialog")).toBeVisible();
+    await page.getByTestId("letter-signature-input").fill("小明");
+    await page.getByTestId("letter-date-input").fill("2026年12月18日");
+    await page.getByTestId("letter-apply-btn").click();
+    await expect(page.getByTestId("letter-dialog")).toBeHidden();
+    const formatted = await page.getByTestId("text-input").inputValue();
+    await expect(page.getByTestId("letter-undo-btn")).toBeVisible();
 
     await page.route("**/api/textfileprocess", (route) =>
       route.fulfill({
@@ -61,11 +70,53 @@ test.describe("文本文件上传", () => {
       .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-table.docx"));
     expect((await rejected).status()).toBe(413);
 
-    await expect(page.getByTestId("text-input")).toHaveValue(/这是一份用于端到端测试的文本文件。/);
+    await expect(page.getByTestId("text-input")).toHaveValue(formatted);
     await expect(page.getByTestId("text-file-name")).toHaveText("sample-letter.txt");
     await expect(page.getByTestId("text-file-input")).toHaveValue("");
+    await expect(page.getByTestId("letter-undo-btn")).toBeVisible();
     expect(
       await page.evaluate(() => localStorage.getItem("selectedTextFileName"))
     ).toBe(JSON.stringify("sample-letter.txt"));
+  });
+
+  test("上传途中切换布局会一起应用新文件名、新正文并清空撤销", async ({ page }) => {
+    await openHome(page);
+    await page.getByTestId("text-input").fill("亲爱的妈妈：\n\n最近一切都好。");
+    await page.getByTestId("letter-format-btn").click();
+    await expect(page.getByTestId("letter-dialog")).toBeVisible();
+    await page.getByTestId("letter-signature-input").fill("小明");
+    await page.getByTestId("letter-date-input").fill("2026年12月18日");
+    await page.getByTestId("letter-apply-btn").click();
+    await expect(page.getByTestId("letter-dialog")).toBeHidden();
+    await expect(page.getByTestId("letter-undo-btn")).toBeVisible();
+
+    let markStarted;
+    const uploadStarted = new Promise((resolve) => {
+      markStarted = resolve;
+    });
+    let releaseUpload;
+    const uploadGate = new Promise((resolve) => {
+      releaseUpload = resolve;
+    });
+    await page.route("**/api/textfileprocess", async (route) => {
+      markStarted();
+      await uploadGate;
+      await route.continue();
+    });
+    const responsePromise = page.waitForResponse("**/api/textfileprocess");
+    await page
+      .getByTestId("text-file-input")
+      .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-table.docx"));
+    await uploadStarted;
+    await page.getByTestId("layout-toggle-btn").click();
+    await expect(page.getByTestId("legacy-layout")).toBeVisible();
+    releaseUpload();
+    expect((await responsePromise).status()).toBe(200);
+
+    await expect(page.getByTestId("text-input")).toHaveValue(
+      "表格前正文\n姓名 年龄\n张三 三十\n表格后正文"
+    );
+    await expect(page.getByTestId("text-file-name")).toHaveText("sample-table.docx");
+    await expect(page.getByTestId("letter-undo-btn")).toHaveCount(0);
   });
 });

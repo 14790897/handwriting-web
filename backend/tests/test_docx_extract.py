@@ -1990,6 +1990,199 @@ class DocxExtractTest(unittest.TestCase):
         self.assertEqual(notes, {"footnote": {}, "endnote": {}})
         self.assertGreaterEqual(charged, len(entries["word/footnotes.xml"]))
 
+    def test_corrupt_altchunk_falls_back_and_charges_budget(self):
+        xml = (
+            "<w:p %s %s xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+            "<mc:AlternateContent><mc:Choice Requires='wps'>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
+            "<wp:docPr id='1' name='textbox'/><a:graphic><a:graphicData "
+            "uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>"
+            "<wps:wsp><wps:cNvSpPr txBox='1'/><wps:spPr/><wps:txbx>"
+            "<w:txbxContent><w:altChunk r:id='rIdAlt'/></w:txbxContent>"
+            "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline>"
+            "</w:drawing></w:r></mc:Choice>"
+            "<mc:Fallback><w:r><w:t>Preview</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:p>" % (nsdecls("w"), _DRAWING_NS)
+        )
+        doc = Document()
+        _append_body_xml(doc, xml)
+        base = self._path("corrupt_chunk_base.docx")
+        doc.save(base)
+        step = self._path("corrupt_chunk_step.docx")
+        html = b"<html><body><p>BAD_CRC_CHUNK</p></body></html>"
+        _add_zip_part(
+            base,
+            step,
+            "word/chunk.html",
+            html,
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+        stored = self._path("corrupt_chunk.docx")
+        with zipfile.ZipFile(stored, "w", zipfile.ZIP_STORED) as zout:
+            for name, data in _read_zip_entries(step).items():
+                zout.writestr(name, data)
+        raw = Path(stored).read_bytes()
+        index = raw.find(b"BAD_CRC_CHUNK")
+        self.assertNotEqual(index, -1)
+        Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
+
+        with app._DocxPackage(stored) as package:
+            package._read_rels(package.main_part)
+            before = package.budget.used
+            self.assertIsNone(package._resolve_chunk(package.main_part, "rIdAlt"))
+            charged = package.budget.used - before
+        self.assertGreaterEqual(charged, len(html))
+        self.assertEqual(read_docx(stored), "Preview")
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc, "convert_file", side_effect=AssertionError("不应调用 pandoc")
+        ) as convert:
+            self.assertEqual(convert_docx_to_text(stored), "Preview")
+        convert.assert_not_called()
+
+    def test_routing_skips_unreferenced_huge_note_part(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        paragraph = doc.add_paragraph("带注")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("routing_note_limit_base.docx")
+        doc.save(base)
+        step = self._path("routing_note_limit_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        out = self._path("routing_note_limit.docx")
+        huge_endnotes = (
+            "<w:endnotes %s><w:endnote w:id='2'><w:p><w:r><w:t>%s</w:t></w:r></w:p>"
+            "</w:endnote></w:endnotes>" % (nsdecls("w"), "X" * 5000)
+        ).encode("utf-8")
+        _add_zip_part(
+            step,
+            out,
+            "word/endnotes.xml",
+            huge_endnotes,
+            _ENDNOTES_CONTENT_TYPE,
+            "rIdEndnotes",
+            _ENDNOTES_REL_TYPE,
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app, "_DOCX_MAX_PART_BYTES", 4096
+        ), patch.object(
+            app.pypandoc, "convert_file", return_value="pandoc 结果"
+        ) as convert:
+            self.assertEqual(convert_docx_to_text(out), "pandoc 结果")
+        convert.assert_called_once()
+
+    def test_append_notes_skips_unreferenced_huge_note_part(self):
+        doc = Document()
+        doc.add_paragraph("前")
+        table = doc.add_table(rows=1, cols=1)
+        table.cell(0, 0).text = "表"
+        paragraph = doc.add_paragraph("带注")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("append_note_limit_base.docx")
+        doc.save(base)
+        step = self._path("append_note_limit_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        out = self._path("append_note_limit.docx")
+        huge_endnotes = (
+            "<w:endnotes %s><w:endnote w:id='2'><w:p><w:r><w:t>%s</w:t></w:r></w:p>"
+            "</w:endnote></w:endnotes>" % (nsdecls("w"), "X" * 5000)
+        ).encode("utf-8")
+        _add_zip_part(
+            step,
+            out,
+            "word/endnotes.xml",
+            huge_endnotes,
+            _ENDNOTES_CONTENT_TYPE,
+            "rIdEndnotes",
+            _ENDNOTES_REL_TYPE,
+        )
+
+        with patch.object(app, "_DOCX_MAX_PART_BYTES", 4096):
+            self.assertEqual(read_docx(out), "前\n表\n带注\n[1] 脚注内容")
+
+    def test_referenced_huge_note_part_limit_propagates(self):
+        doc = Document()
+        paragraph = doc.add_paragraph("带注")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:endnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("referenced_note_limit_base.docx")
+        doc.save(base)
+        out = self._path("referenced_note_limit.docx")
+        huge_endnotes = (
+            "<w:endnotes %s><w:endnote w:id='2'><w:p><w:r><w:t>%s</w:t></w:r></w:p>"
+            "</w:endnote></w:endnotes>" % (nsdecls("w"), "X" * 5000)
+        ).encode("utf-8")
+        _add_zip_part(
+            base,
+            out,
+            "word/endnotes.xml",
+            huge_endnotes,
+            _ENDNOTES_CONTENT_TYPE,
+            "rIdEndnotes",
+            _ENDNOTES_REL_TYPE,
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app, "_DOCX_MAX_PART_BYTES", 4096
+        ), patch.object(app.pypandoc, "convert_file") as convert:
+            with self.assertRaises(app._DocxLimitError):
+                convert_docx_to_text(out)
+        convert.assert_not_called()
+
+    def test_docx_wide_row_with_multiline_cell_aligns_in_column_order(self):
+        cell_count = 1000
+        cells = "".join(
+            "<w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc>"
+            for _ in range(cell_count)
+        )
+        cells += (
+            "<w:tc><w:p><w:r><w:t>L1</w:t></w:r></w:p><w:p/>"
+            "<w:p><w:r><w:t>L3</w:t></w:r></w:p></w:tc>"
+        )
+        cells += (
+            "<w:tc><w:p><w:r><w:t>R1</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>R2</w:t></w:r></w:p>"
+            "<w:p><w:r><w:t>R3</w:t></w:r></w:p></w:tc>"
+        )
+        doc = Document()
+        _append_body_xml(
+            doc, "<w:tbl %s><w:tr>%s</w:tr></w:tbl>" % (nsdecls("w"), cells)
+        )
+        path = self._path("wide_docx_row.docx")
+        doc.save(path)
+
+        self.assertEqual(
+            read_docx(path).split("\n"),
+            [" ".join(["x"] * cell_count + ["L1", "R1"]), "R2", "L3 R3"],
+        )
+
     def test_inline_wrapper_br_preserves_paragraph_breaks(self):
         self.assertEqual(
             app._html_chunk_lines(b"<p>A<span><br></span>B</p>"), ["A", "B"]
@@ -1999,10 +2192,23 @@ class DocxExtractTest(unittest.TestCase):
             ["A", "B"],
         )
         self.assertEqual(
+            app._html_chunk_lines(b"<p>A<span>B<br>C</span>D</p>"), ["AB", "CD"]
+        )
+        self.assertEqual(
+            app._html_chunk_lines(b"<p>A<span><em>B<br>C</em>D</span>E</p>"),
+            ["AB", "CDE"],
+        )
+        self.assertEqual(
             app._html_chunk_lines(
                 b"<table><tr><td>A<span><br></span>B</td></tr></table>"
             ),
             ["A B"],
+        )
+        self.assertEqual(
+            app._html_chunk_lines(
+                b"<table><tr><td>A<span>B<br>C</span>D</td></tr></table>"
+            ),
+            ["AB CD"],
         )
 
     def test_unmatched_end_tags_are_bounded(self):
@@ -2095,12 +2301,46 @@ class DocxExtractTest(unittest.TestCase):
         ), patch.object(app, "safe_remove_file", return_value=False):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
-        left = list(upload_dir.iterdir())
-        self.assertEqual(len(left), 1)
-        self.assertTrue(left[0].name.endswith("_limit.docx"))
-        self.assertNotEqual(left[0].name, "limit.docx")
+        names = {item.name for item in upload_dir.iterdir()}
+        self.assertEqual(len(names), 2)
+        temp_name = next(name for name in names if name.endswith("_limit.docx"))
+        self.assertNotEqual(temp_name, "limit.docx")
+        self.assertIn(temp_name + ".cleanup", names)
+        active = upload_dir / "active-upload.docx"
+        active.write_text("in progress", encoding="utf-8")
         app.schedule_clean.clear_temp_dir()
-        self.assertEqual(list(upload_dir.iterdir()), [])
+        self.assertEqual(
+            sorted(item.name for item in upload_dir.iterdir()),
+            ["active-upload.docx"],
+        )
+
+    def test_scheduled_sweep_retries_failed_released_upload(self):
+        upload_dir = Path(self.tmpdir) / "textfileprocess"
+        upload_dir.mkdir()
+        previous_cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        self.addCleanup(os.chdir, previous_cwd)
+        released = upload_dir / "released.docx"
+        released.write_text("released", encoding="utf-8")
+        app.schedule_clean.defer_upload_cleanup(str(released))
+        marker = Path(str(released) + ".cleanup")
+        self.assertTrue(marker.exists())
+
+        real_unlink = os.unlink
+
+        def busy_unlink(path):
+            if os.path.basename(path) == "released.docx":
+                raise PermissionError("file is in use")
+            return real_unlink(path)
+
+        with patch.object(app.schedule_clean.os, "unlink", side_effect=busy_unlink):
+            app.schedule_clean.clear_temp_dir()
+        self.assertTrue(released.exists())
+        self.assertTrue(marker.exists())
+
+        app.schedule_clean.clear_temp_dir()
+        self.assertFalse(released.exists())
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

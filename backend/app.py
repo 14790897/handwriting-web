@@ -179,9 +179,13 @@ def safe_remove_file(file_path, max_retries=3):
 
 
 def remove_upload_temp_file(file_path):
-    """2026-12-18：删除上传临时文件；失败时留给覆盖 textfileprocess 的定时清理。"""
+    """2026-12-18：删除上传临时文件；失败时标记为延迟清理，避免定时清理误删进行中的上传。"""
     if safe_remove_file(file_path):
         return True
+    try:
+        schedule_clean.defer_upload_cleanup(file_path)
+    except OSError as exc:
+        logger.warning(f"标记上传临时文件延迟清理失败: {file_path}: {exc}")
     logger.warning(f"上传临时文件暂未删除，将由定时清理处理: {file_path}")
     return False
 
@@ -851,12 +855,17 @@ def _docx_render_row(tr, lines, resolve_chunk, refs):
     _docx_emit_cell_items(
         _docx_unwrap_items(tr, qn("w:tc")), cell_lines_list, resolve_chunk, refs
     )
-    row_height = max((len(cell) for cell in cell_lines_list), default=0)
-    for index in range(row_height):
-        parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
-        # 整行都是空占位时不输出，但空占位不会让后面的行往前挪
-        if any(parts):
-            lines.append(" ".join(part for part in parts if part))
+    # 2026-12-18：按行号建桶收集非空行，保持列顺序和中间空行对齐，避免宽行反复扫描所有单元格
+    buckets = []
+    for cell in cell_lines_list:
+        for index, part in enumerate(cell):
+            if index >= len(buckets):
+                buckets.extend([] for _ in range(index + 1 - len(buckets)))
+            if part:
+                buckets[index].append(part)
+    for bucket in buckets:
+        if bucket:
+            lines.append(" ".join(bucket))
 
 
 def _docx_emit_row_items(items, lines, resolve_chunk, refs):
@@ -1185,6 +1194,9 @@ class _DocxPackage:
         raise ValueError("docx 找不到主文档部件")
 
     def _resolve_chunk(self, source_part, rid):
+        import zipfile
+        import zlib
+
         rel = self._read_rels(source_part).get(rid)
         if rel is None:
             return None
@@ -1192,15 +1204,31 @@ class _DocxPackage:
         actual = self.actual_part_name(target)
         if actual is None:
             return None
-        return self.content_type_for(actual), self.read_part(actual)
+        try:
+            data = self.read_part(actual)
+        except (zipfile.BadZipFile, zlib.error) as exc:
+            # 2026-12-18：可选分片 ZIP 完整性损坏按空分片处理，让渲染器继续尝试 Fallback；
+            # read_part 的 finally 已经扣过预算，超限错误不在此捕获
+            logger.warning("docx 可选分片损坏，已按空内容处理: %s (%s)", actual, exc)
+            return None
+        return self.content_type_for(actual), data
 
     def resolver_for(self, source_part):
         return _DocxChunkResolver(self, source_part)
 
-    def load_notes(self):
-        """2026-12-18：读取脚注 / 尾注部件，返回 {kind: {id: (元素, 所属部件路径)}}。"""
+    def load_notes(self, kinds=None):
+        """2026-12-18：读取脚注 / 尾注部件，返回 {kind: {id: (元素, 所属部件路径)}}。
+
+        kinds 为 None 时读取两类；传入集合时只读被引用的注文部件，避免未引用的大部件触发限制或额外 IO。
+        """
         import posixpath
 
+        if kinds is None:
+            wanted = {"footnote", "endnote"}
+        elif isinstance(kinds, str):
+            wanted = {kinds}
+        else:
+            wanted = set(kinds)
         notes = {"footnote": {}, "endnote": {}}
         main_dir = posixpath.dirname(self.main_part)
         main_rels = self._read_rels(self.main_part)
@@ -1208,6 +1236,8 @@ class _DocxPackage:
             ("footnote", "footnotes", "footnote"),
             ("endnote", "endnotes", "endnote"),
         ):
+            if kind not in wanted:
+                continue
             part_path = None
             for rel_type, target in main_rels.values():
                 if rel_type.rsplit("/", 1)[-1] == suffix:
@@ -1530,14 +1560,15 @@ def _html_chunk_lines(data, charset=None):
     has_block, has_br = has_block_maps(parser.root)
     result = []
 
-    def new_sequence_frame(node, mode, out):
+    def new_sequence_frame(node, mode, out, buf=None, transparent=False):
         return {
             "type": "sequence",
             "children": node["children"],
             "idx": 0,
             "mode": mode,
             "out": out,
-            "buf": [],
+            "buf": [] if buf is None else buf,
+            "transparent": transparent,
         }
 
     def flush_frame(frame):
@@ -1585,7 +1616,8 @@ def _html_chunk_lines(data, charset=None):
         frame = frames[-1]
         if frame["type"] == "sequence":
             if frame["idx"] >= len(frame["children"]):
-                flush_frame(frame)
+                if not frame["transparent"]:
+                    flush_frame(frame)
                 frames.pop()
                 continue
             child = frame["children"][frame["idx"]]
@@ -1610,10 +1642,21 @@ def _html_chunk_lines(data, charset=None):
                 tag in block_tags
                 or tag in table_part_tags
                 or has_block.get(id(child), False)
-                or (frame["mode"] == "blocks" and has_br.get(id(child), False))
             ):
                 flush_frame(frame)
                 frames.append(new_sequence_frame(child, frame["mode"], frame["out"]))
+                continue
+            if frame["mode"] == "blocks" and has_br.get(id(child), False):
+                # 2026-12-18：内联包装里的 <br> 共用父缓冲区换行，保留 A<span>B<br>C</span>D 的 AB / CD
+                frames.append(
+                    new_sequence_frame(
+                        child,
+                        frame["mode"],
+                        frame["out"],
+                        buf=frame["buf"],
+                        transparent=True,
+                    )
+                )
                 continue
             frame["buf"].append(inline_text(child))
             continue
@@ -1706,7 +1749,7 @@ def _docx_append_notes(package, lines, refs):
     """2026-12-18：按正文提取时收集到的引用顺序补上脚注 / 尾注文字。"""
     if not refs:
         return
-    notes = package.load_notes()
+    notes = package.load_notes({kind for kind, _ in refs})
     if not notes["footnote"] and not notes["endnote"]:
         return
     counters = {"footnote": 0, "endnote": 0}
@@ -1856,7 +1899,7 @@ def _docx_needs_own_extractor(file_path):
             return False
         # 2026-12-18：正文只引用普通脚注 / 尾注时 body 可能看起来不需要自有提取器，
         # 但注文里的 altChunk / 表格等结构 pandoc 也会丢，需要按引用检查注文部件
-        notes = package.load_notes()
+        notes = package.load_notes({kind for kind, _ in body_refs})
         checked = set()
         for kind, note_id in body_refs:
             key = (kind, note_id)
