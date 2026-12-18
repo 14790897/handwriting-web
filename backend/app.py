@@ -183,11 +183,32 @@ def remove_upload_temp_file(file_path):
     if safe_remove_file(file_path):
         return True
     try:
+        # 2026-12-18：请求已完成但文件暂时删不掉时先清空内容，避免延迟删除积压占用磁盘
+        if os.path.isfile(file_path):
+            with open(file_path, "wb"):
+                pass
+    except OSError as exc:
+        logger.warning(f"清空延迟清理的上传临时文件失败: {file_path}: {exc}")
+    try:
         schedule_clean.defer_upload_cleanup(file_path)
     except OSError as exc:
         logger.warning(f"标记上传临时文件延迟清理失败: {file_path}: {exc}")
     logger.warning(f"上传临时文件暂未删除，将由定时清理处理: {file_path}")
     return False
+
+
+def extract_uploaded_text(file_path, original_filename):
+    """2026-12-18：从上传临时文件提取正文；由接口放到工作者线程执行避免阻塞事件循环。"""
+    if original_filename.endswith(".docx"):
+        return convert_docx_to_text(file_path)
+    if original_filename.endswith(".pdf"):
+        return read_pdf(file_path)
+    if original_filename.endswith(".txt") or original_filename.endswith(".rtf"):
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    if original_filename.endswith(".doc"):
+        return "doc文件暂不支持"
+    return "读取失败"
 
 
 def safe_save_and_close_image(image, image_path):
@@ -855,17 +876,14 @@ def _docx_render_row(tr, lines, resolve_chunk, refs):
     _docx_emit_cell_items(
         _docx_unwrap_items(tr, qn("w:tc")), cell_lines_list, resolve_chunk, refs
     )
-    # 2026-12-18：按行号建桶收集非空行，保持列顺序和中间空行对齐，避免宽行反复扫描所有单元格
-    buckets = []
+    # 2026-12-18：按非空行号建桶收集，保持列顺序和中间空行对齐；空白只跳过不占桶
+    buckets = {}
     for cell in cell_lines_list:
         for index, part in enumerate(cell):
-            if index >= len(buckets):
-                buckets.extend([] for _ in range(index + 1 - len(buckets)))
             if part:
-                buckets[index].append(part)
-    for bucket in buckets:
-        if bucket:
-            lines.append(" ".join(bucket))
+                buckets.setdefault(index, []).append(part)
+    for index in sorted(buckets):
+        lines.append(" ".join(buckets[index]))
 
 
 def _docx_emit_row_items(items, lines, resolve_chunk, refs):
@@ -1003,6 +1021,10 @@ _DOCX_EMBEDDED_DOCX_TYPES = (
 _DOCX_MAX_PART_BYTES = 32 * 1024 * 1024
 _DOCX_MAX_TOTAL_BYTES = 128 * 1024 * 1024
 _DOCX_MAX_NESTING_DEPTH = 5
+# 2026-12-18：HTML 分片渲染同样来自上传文档，单独限制标签深度、节点数与累计渲染工作量
+_DOCX_MAX_HTML_DEPTH = 512
+_DOCX_MAX_HTML_NODES = 200000
+_DOCX_MAX_HTML_WORK = 256 * 1024 * 1024
 
 
 class _DocxLimitError(ValueError):
@@ -1014,12 +1036,33 @@ class _DocxLimitError(ValueError):
 
 
 class _DocxReadBudget:
-    """2026-12-18：主文档与内嵌 docx 分片共享的解压读取预算。"""
+    """2026-12-18：主文档与内嵌 docx 分片共享的解压读取与 HTML 渲染预算。"""
 
     def __init__(self):
         self.max_part_bytes = _DOCX_MAX_PART_BYTES
         self.max_total_bytes = _DOCX_MAX_TOTAL_BYTES
         self.used = 0
+        self.max_html_depth = _DOCX_MAX_HTML_DEPTH
+        self.max_html_nodes = _DOCX_MAX_HTML_NODES
+        self.max_html_work = _DOCX_MAX_HTML_WORK
+        self.html_nodes = 0
+        self.html_work = 0
+
+    def charge_html_node(self):
+        self.html_nodes += 1
+        if self.html_nodes > self.max_html_nodes:
+            raise _DocxLimitError("DOCX HTML content is too complex to process")
+
+    def charge_html_work(self, amount):
+        self.html_work += amount
+        if self.html_work > self.max_html_work:
+            raise _DocxLimitError("DOCX HTML content is too complex to process")
+
+    def check_html_depth(self, depth):
+        if depth > self.max_html_depth:
+            raise _DocxLimitError(
+                "DOCX HTML nesting is too deep to process", status_code=400
+            )
 
 
 class _DocxChunkResolver:
@@ -1206,9 +1249,9 @@ class _DocxPackage:
             return None
         try:
             data = self.read_part(actual)
-        except (zipfile.BadZipFile, zlib.error) as exc:
-            # 2026-12-18：可选分片 ZIP 完整性损坏按空分片处理，让渲染器继续尝试 Fallback；
-            # read_part 的 finally 已经扣过预算，超限错误不在此捕获
+        except (zipfile.BadZipFile, zlib.error, OSError) as exc:
+            # 2026-12-18：可选分片 ZIP 完整性损坏（含 BZIP2 抛出 OSError）按空分片处理，
+            # 让渲染器继续尝试 Fallback；read_part 的 finally 已经扣过预算，超限错误不在此捕获
             logger.warning("docx 可选分片损坏，已按空内容处理: %s (%s)", actual, exc)
             return None
         return self.content_type_for(actual), data
@@ -1299,13 +1342,16 @@ def _decode_docx_chunk_text(data, charset=None):
     return data.decode("utf-8", errors="ignore")
 
 
-def _html_chunk_lines(data, charset=None):
+def _html_chunk_lines(data, charset=None, budget=None):
     """2026-12-18：把 altChunk 的 HTML 分片转成文本行。
 
     先建一棵宽松的 DOM（补上省略的 </td> / </tr> / </table>），再遍历输出：
     块级标签断行，表格一行输出一行，单元格里的嵌套表格按多行单元格对齐，不会丢外层文字。
+    HTML 标签深度、节点数和累计渲染工作量都受 budget 约束，超限抛 _DocxLimitError。
     """
     from html.parser import HTMLParser
+
+    budget = budget if budget is not None else _DocxReadBudget()
 
     void_tags = {
         "area",
@@ -1363,14 +1409,16 @@ def _html_chunk_lines(data, charset=None):
     }
 
     class TreeBuilder(HTMLParser):
-        def __init__(self):
+        def __init__(self, budget):
             super().__init__(convert_charrefs=True)
+            self.budget = budget
             self.root = {"tag": "#root", "children": []}
             self.stack = [self.root]
             # 2026-12-18：tag -> 仍在栈中的下标列表，避免未匹配结束标签反复扫描整个栈
             self.tag_positions = {}
 
         def _append(self, tag):
+            self.budget.charge_html_node()
             node = {"tag": tag, "children": []}
             self.stack[-1]["children"].append(node)
             return node
@@ -1395,6 +1443,8 @@ def _html_chunk_lines(data, charset=None):
             del self.stack[index:]
 
         def _push(self, tag):
+            # 2026-12-18：栈深度包含 root，新标签深度等于当前栈长度
+            self.budget.check_html_depth(len(self.stack))
             node = self._append(tag)
             self.stack.append(node)
             self.tag_positions.setdefault(tag, []).append(len(self.stack) - 1)
@@ -1553,7 +1603,7 @@ def _html_chunk_lines(data, charset=None):
                 stack.extend(reversed(child["children"]))
         return cells
 
-    parser = TreeBuilder()
+    parser = TreeBuilder(budget)
     parser.feed(_decode_docx_chunk_text(data, charset))
     parser.close()
 
@@ -1572,7 +1622,10 @@ def _html_chunk_lines(data, charset=None):
         }
 
     def flush_frame(frame):
-        text = " ".join("".join(frame["buf"]).split())
+        raw = "".join(frame["buf"])
+        # 2026-12-18：拼接、空白归一化和后续表格复制都计入渲染工作量
+        budget.charge_html_work(len(raw))
+        text = " ".join(raw.split())
         if text:
             frame["out"].append(text)
         frame["buf"].clear()
@@ -1598,17 +1651,20 @@ def _html_chunk_lines(data, charset=None):
         }
 
     def emit_row_lines(table_frame):
-        # 2026-12-18：按行号建桶，按列顺序收集；避免宽行里为每个输出行重扫所有单元格
-        buckets = []
+        # 2026-12-18：按非空行号建桶，避免中间空行分配大量空列表；按列顺序收集，保持对齐
+        buckets = {}
         for cell in table_frame["cell_lines_list"]:
             for index, line in enumerate(cell):
-                if index >= len(buckets):
-                    buckets.extend([] for _ in range(index + 1 - len(buckets)))
                 if line:
-                    buckets[index].append(line)
-        for bucket in buckets:
-            if bucket:
-                table_frame["out"].append(" ".join(bucket))
+                    buckets.setdefault(index, []).append(line)
+        for index in sorted(buckets):
+            bucket = buckets[index]
+            if len(bucket) == 1:
+                table_frame["out"].append(bucket[0])
+            else:
+                line = " ".join(bucket)
+                budget.charge_html_work(len(line))
+                table_frame["out"].append(line)
 
     # 2026-12-18：用显式帧栈代替递归渲染，保留块级断行、嵌套表格按行对齐和单元格内换行
     frames = [new_sequence_frame(parser.root, "blocks", result)]
@@ -1623,6 +1679,7 @@ def _html_chunk_lines(data, charset=None):
             child = frame["children"][frame["idx"]]
             frame["idx"] += 1
             if isinstance(child, str):
+                budget.charge_html_work(len(child))
                 frame["buf"].append(child)
                 continue
             tag = child["tag"]
@@ -1630,6 +1687,7 @@ def _html_chunk_lines(data, charset=None):
                 continue
             if tag == "br":
                 if frame["mode"] == "cell":
+                    budget.charge_html_work(1)
                     frame["buf"].append(" ")
                 else:
                     flush_frame(frame)
@@ -1638,16 +1696,15 @@ def _html_chunk_lines(data, charset=None):
                 flush_frame(frame)
                 frames.append(new_table_frame(child, frame["out"]))
                 continue
-            if (
-                tag in block_tags
-                or tag in table_part_tags
-                or has_block.get(id(child), False)
-            ):
+            if tag in block_tags or tag in table_part_tags:
                 flush_frame(frame)
                 frames.append(new_sequence_frame(child, frame["mode"], frame["out"]))
                 continue
-            if frame["mode"] == "blocks" and has_br.get(id(child), False):
-                # 2026-12-18：内联包装里的 <br> 共用父缓冲区换行，保留 A<span>B<br>C</span>D 的 AB / CD
+            if frame["mode"] == "blocks" and (
+                has_block.get(id(child), False) or has_br.get(id(child), False)
+            ):
+                # 2026-12-18：块级模式下的内联包装共用父缓冲区，块和 <br> 自己触发换行，
+                # 不在包装边界额外断开，保留 A<a>X<br><div>Z</div>Y</a>B 的 AX / Z / YB
                 frames.append(
                     new_sequence_frame(
                         child,
@@ -1658,7 +1715,13 @@ def _html_chunk_lines(data, charset=None):
                     )
                 )
                 continue
-            frame["buf"].append(inline_text(child))
+            if frame["mode"] == "cell" and has_block.get(id(child), False):
+                flush_frame(frame)
+                frames.append(new_sequence_frame(child, frame["mode"], frame["out"]))
+                continue
+            inline = inline_text(child)
+            budget.charge_html_work(len(inline))
+            frame["buf"].append(inline)
             continue
 
         if frame["pending_cell_lines"] is not None:
@@ -1707,6 +1770,7 @@ def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
     if not chunk:
         return
     content_type, blob = chunk
+    budget = getattr(resolve_chunk, "budget", None)
     # 2026-12-18：ContentType 可能带参数（如 charset=utf-16），按 MIME 头解析出媒体类型和字符集
     mime = Message()
     if content_type:
@@ -1717,10 +1781,9 @@ def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
         media_type = ""
         charset = None
     if media_type in ("text/html", "application/xhtml+xml"):
-        lines.extend(_html_chunk_lines(blob, charset))
+        lines.extend(_html_chunk_lines(blob, charset, budget=budget))
     elif media_type in _DOCX_EMBEDDED_DOCX_TYPES:
         resolver = resolve_chunk
-        budget = getattr(resolver, "budget", None)
         depth = getattr(resolver, "depth", 0) + 1
         if depth > _DOCX_MAX_NESTING_DEPTH:
             raise _DocxLimitError(
@@ -1739,7 +1802,9 @@ def _docx_altchunk_lines(alt_chunk, lines, resolve_chunk):
             if part.get_content_type() != "text/html":
                 continue
             payload = part.get_payload(decode=True) or b""
-            lines.extend(_html_chunk_lines(payload, part.get_content_charset()))
+            lines.extend(
+                _html_chunk_lines(payload, part.get_content_charset(), budget=budget)
+            )
             return
     elif media_type.startswith("text/plain"):
         lines.extend(_decode_docx_chunk_text(blob, charset).splitlines())
@@ -3017,23 +3082,16 @@ async def textfileprocess(request: Request, file: UploadFile = File(...)):
         or file.filename.endswith(".txt")
         or file.filename.endswith(".rtf")
     ):
-        filename = secure_filename(file.filename)
-        # 2026-12-18：每次上传使用独立文件名，延迟清理不会误删后续同名上传
-        filepath = os.path.join(".", "textfileprocess", f"{uuid4().hex}_{filename}")
+        # 2026-12-18：临时路径只保留 UUID 与扩展名，避免长文件名使路径超过文件系统组件上限
+        extension = os.path.splitext(file.filename)[1].lower()
+        filepath = os.path.join(".", "textfileprocess", f"{uuid4().hex}{extension}")
         content = await file.read()
         with open(filepath, "wb") as f:
             f.write(content)
-        text = "读取失败"  # Default value for text
         try:
-            if file.filename.endswith(".docx"):
-                text = convert_docx_to_text(filepath)
-            elif file.filename.endswith(".pdf"):
-                text = read_pdf(filepath)
-            elif file.filename.endswith(".txt") or file.filename.endswith(".rtf"):
-                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                    text = f.read()
-            elif file.filename.endswith(".doc"):
-                text = "doc文件暂不支持"
+            text = await asyncio.to_thread(
+                extract_uploaded_text, filepath, file.filename
+            )
         except _DocxLimitError as e:
             # 2026-12-18：展开体积或嵌套深度超限属于上传内容问题，返回受控 4xx 而不是 500
             remove_upload_temp_file(filepath)

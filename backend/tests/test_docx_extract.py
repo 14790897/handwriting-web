@@ -1543,15 +1543,48 @@ class DocxExtractTest(unittest.TestCase):
 
     def test_deeply_nested_html_does_not_raise_recursion_error(self):
         spans = (
-            "<div>" + "<span>" * 2000 + "深层文字" + "</span>" * 2000 + "</div>"
+            "<div>" + "<span>" * 200 + "深层文字" + "</span>" * 200 + "</div>"
         ).encode("utf-8")
         self.assertEqual(app._html_chunk_lines(spans), ["深层文字"])
 
-        depth = 1200
+        depth = 100
         nested_table = (
             "<table><tr><td>" * depth + "深层表格" + "</td></tr></table>" * depth
         ).encode("utf-8")
         self.assertEqual(app._html_chunk_lines(nested_table), ["深层表格"])
+
+    def test_html_nesting_depth_limit_is_enforced(self):
+        with self.assertRaises(app._DocxLimitError) as ctx:
+            app._html_chunk_lines(
+                ("<span>" * 2000 + "x" + "</span>" * 2000).encode("utf-8")
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        with self.assertRaises(app._DocxLimitError):
+            app._html_chunk_lines(
+                (
+                    "<table><tr><td>" * 200 + "x" + "</td></tr></table>" * 200
+                ).encode("utf-8")
+            )
+
+    def test_html_render_work_and_node_budgets_are_enforced(self):
+        html = (
+            "<table><tr><td>X</td><td>" + "Y" * 1000 + "</td></tr></table>"
+        ).encode("utf-8")
+        with patch.object(app, "_DOCX_MAX_HTML_WORK", 1500):
+            with self.assertRaises(app._DocxLimitError):
+                app._html_chunk_lines(html)
+        with patch.object(app, "_DOCX_MAX_HTML_NODES", 10):
+            with self.assertRaises(app._DocxLimitError):
+                app._html_chunk_lines(b"<p>" + b"<span>x</span>" * 10 + b"</p>")
+
+        with patch.object(app, "_DOCX_MAX_HTML_WORK", 5000):
+            budget = app._DocxReadBudget()
+            app._html_chunk_lines(b"<p>" + b"x" * 100 + b"</p>", budget=budget)
+            self.assertGreater(budget.html_work, 0)
+            with self.assertRaises(app._DocxLimitError):
+                app._html_chunk_lines(
+                    b"<p>" + b"x" * 5000 + b"</p>", budget=budget
+                )
 
     def test_docx_part_size_limit_is_enforced_without_pandoc_fallback(self):
         doc = Document()
@@ -2183,6 +2216,53 @@ class DocxExtractTest(unittest.TestCase):
             [" ".join(["x"] * cell_count + ["L1", "R1"]), "R2", "L3 R3"],
         )
 
+    def test_optional_chunk_oserror_falls_back_and_limit_propagates(self):
+        xml = (
+            "<w:p %s %s xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+            "<mc:AlternateContent><mc:Choice Requires='wps'>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
+            "<wp:docPr id='1' name='textbox'/><a:graphic><a:graphicData "
+            "uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>"
+            "<wps:wsp><wps:cNvSpPr txBox='1'/><wps:spPr/><wps:txbx>"
+            "<w:txbxContent><w:altChunk r:id='rIdAlt'/></w:txbxContent>"
+            "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline>"
+            "</w:drawing></w:r></mc:Choice>"
+            "<mc:Fallback><w:r><w:t>Preview</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:p>" % (nsdecls("w"), _DRAWING_NS)
+        )
+        doc = Document()
+        _append_body_xml(doc, xml)
+        base = self._path("bzip2_chunk_base.docx")
+        doc.save(base)
+        out = self._path("bzip2_chunk.docx")
+        _add_zip_part(
+            base,
+            out,
+            "word/chunk.html",
+            b"<html><body><p>BZIP2</p></body></html>",
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+        original_read_part = app._DocxPackage.read_part
+
+        def fail_bzip2(package, part_path):
+            if part_path.endswith("chunk.html"):
+                raise OSError("Invalid data stream")
+            return original_read_part(package, part_path)
+
+        with patch.object(app._DocxPackage, "read_part", fail_bzip2):
+            self.assertEqual(read_docx(out), "Preview")
+
+        def fail_limit(package, part_path):
+            if part_path.endswith("chunk.html"):
+                raise app._DocxLimitError("DOCX content is too large to process")
+            return original_read_part(package, part_path)
+
+        with patch.object(app._DocxPackage, "read_part", fail_limit):
+            with self.assertRaises(app._DocxLimitError):
+                read_docx(out)
+
     def test_inline_wrapper_br_preserves_paragraph_breaks(self):
         self.assertEqual(
             app._html_chunk_lines(b"<p>A<span><br></span>B</p>"), ["A", "B"]
@@ -2210,12 +2290,16 @@ class DocxExtractTest(unittest.TestCase):
             ),
             ["AB CD"],
         )
+        self.assertEqual(
+            app._html_chunk_lines(b"<div>A<a>X<br><div>Z</div>Y</a>B</div>"),
+            ["AX", "Z", "YB"],
+        )
 
     def test_unmatched_end_tags_are_bounded(self):
         start = time.monotonic()
-        html = (b"<span>" * 8000) + b"ok" + (b"</b>" * 8000)
+        html = (b"<span>" * 200) + b"ok" + (b"</b>" * 8000)
         self.assertEqual(app._html_chunk_lines(html), ["ok"])
-        self.assertEqual(app._html_chunk_lines(b"<td>" * 8000), [])
+        self.assertEqual(app._html_chunk_lines(b"<td>" * 200), [])
         self.assertLess(time.monotonic() - start, 2.0)
 
     def test_html_wide_row_with_multiline_cell_aligns_in_column_order(self):
@@ -2267,6 +2351,41 @@ class DocxExtractTest(unittest.TestCase):
         self.assertIn("too large", json.loads(response.body)["error"])
         self.assertEqual(list(upload_dir.iterdir()), [])
 
+    def test_textfileprocess_shortens_long_upload_filename(self):
+        from starlette.datastructures import UploadFile
+        from starlette.requests import Request
+
+        upload_dir = Path(self.tmpdir) / "textfileprocess"
+        upload_dir.mkdir()
+        previous_cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        self.addCleanup(os.chdir, previous_cwd)
+        doc = Document()
+        doc.add_paragraph("正文")
+        path = self._path("endpoint_long_name.docx")
+        doc.save(path)
+        upload = UploadFile(
+            filename="a" * 219 + ".docx",
+            file=io.BytesIO(Path(path).read_bytes()),
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/textfileprocess",
+                "headers": [],
+                "client": ("testclient", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "query_string": b"",
+            }
+        )
+        with patch.object(app, "_pandoc_available", False):
+            response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body)["text"], "正文")
+        self.assertEqual(list(upload_dir.iterdir()), [])
+
     def test_textfileprocess_failed_cleanup_uses_unique_path_and_scheduled_sweep(self):
         from starlette.datastructures import UploadFile
         from starlette.requests import Request
@@ -2303,9 +2422,11 @@ class DocxExtractTest(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         names = {item.name for item in upload_dir.iterdir()}
         self.assertEqual(len(names), 2)
-        temp_name = next(name for name in names if name.endswith("_limit.docx"))
+        temp_name = next(name for name in names if name.endswith(".docx"))
+        self.assertRegex(temp_name, r"^[0-9a-f]{32}\.docx$")
         self.assertNotEqual(temp_name, "limit.docx")
         self.assertIn(temp_name + ".cleanup", names)
+        self.assertEqual((upload_dir / temp_name).stat().st_size, 0)
         active = upload_dir / "active-upload.docx"
         active.write_text("in progress", encoding="utf-8")
         app.schedule_clean.clear_temp_dir()
@@ -2341,6 +2462,41 @@ class DocxExtractTest(unittest.TestCase):
         app.schedule_clean.clear_temp_dir()
         self.assertFalse(released.exists())
         self.assertFalse(marker.exists())
+
+
+    def test_clear_temp_dir_guards_listdir_errors(self):
+        upload_dir = Path(self.tmpdir) / "textfileprocess"
+        upload_dir.mkdir()
+        (Path(self.tmpdir) / "temp").mkdir()
+        previous_cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        self.addCleanup(os.chdir, previous_cwd)
+        active = upload_dir / "active.docx"
+        active.write_text("active", encoding="utf-8")
+        released = upload_dir / "released.docx"
+        released.write_text("released", encoding="utf-8")
+        app.schedule_clean.defer_upload_cleanup(str(released))
+
+        real_listdir = os.listdir
+
+        def deny_temp(path):
+            if path == "./temp":
+                raise PermissionError("denied")
+            return real_listdir(path)
+
+        with patch.object(app.schedule_clean.os, "listdir", side_effect=deny_temp):
+            app.schedule_clean.clear_temp_dir()
+        self.assertTrue(active.exists())
+        self.assertFalse(released.exists())
+
+        def deny_both(path):
+            if path in ("./temp", "./textfileprocess"):
+                raise PermissionError("denied")
+            return real_listdir(path)
+
+        with patch.object(app.schedule_clean.os, "listdir", side_effect=deny_both):
+            app.schedule_clean.clear_temp_dir()
+        self.assertTrue(active.exists())
 
 
 if __name__ == "__main__":

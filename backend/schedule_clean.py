@@ -22,12 +22,27 @@ def _delete_path(file_path):
         shutil.rmtree(file_path)
 
 
+def _truncate_if_file(file_path):
+    # 2026-12-18：仍删不掉的已释放上传先清空内容，避免积压文档占用磁盘
+    try:
+        if os.path.isfile(file_path):
+            with open(file_path, 'wb'):
+                pass
+    except OSError:
+        pass
+
+
 def _cleanup_released_uploads():
     upload_dir = './textfileprocess'
     if not os.path.isdir(upload_dir):
         return
     suffix = DEFERRED_UPLOAD_MARKER_SUFFIX
-    for filename in os.listdir(upload_dir):
+    try:
+        filenames = os.listdir(upload_dir)
+    except OSError as e:
+        print(f'Failed to list {upload_dir}. Reason: {e}')
+        return
+    for filename in filenames:
         if not filename.endswith(suffix):
             continue
         marker_path = os.path.join(upload_dir, filename)
@@ -43,6 +58,7 @@ def _cleanup_released_uploads():
             _delete_path(target_path)
             os.unlink(marker_path)
         except Exception as e:
+            _truncate_if_file(target_path)
             print(f'Failed to delete {target_path}. Reason: {e}')
 
 
@@ -50,7 +66,12 @@ def clear_temp_dir():
     # 2026-12-18：./temp 仍整体清理；./textfileprocess 只清理已释放上传的标记文件
     temp_dir = './temp'
     if os.path.exists(temp_dir):
-        for filename in os.listdir(temp_dir):
+        try:
+            filenames = os.listdir(temp_dir)
+        except OSError as e:
+            print(f'Failed to list {temp_dir}. Reason: {e}')
+            filenames = []
+        for filename in filenames:
             file_path = os.path.join(temp_dir, filename)
             try:
                 _delete_path(file_path)
@@ -64,7 +85,11 @@ schedule.every().day.at("00:00").do(clear_temp_dir)
 def run_schedule():
     schedule.every().day.at("00:00").do(clear_temp_dir)
     while True:
-        schedule.run_pending()
+        try:
+            schedule.run_pending()
+        except Exception as e:
+            # 2026-12-18：单个定时任务异常不应让清理线程退出
+            print(f'Failed to run scheduled cleanup. Reason: {e}')
         time.sleep(1000)
 
 def start_schedule_thread():
