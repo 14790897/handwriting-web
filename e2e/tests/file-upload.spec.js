@@ -38,4 +38,34 @@ test.describe("文本文件上传", () => {
     );
     await expect(page.getByTestId("text-file-name")).toHaveText("sample-textbox-table.docx");
   });
+
+  test("上传被拒绝时不显示失败文件名且保留旧正文", async ({ page }) => {
+    await openHome(page);
+
+    await page
+      .getByTestId("text-file-input")
+      .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-letter.txt"));
+    await expect(page.getByTestId("text-input")).toHaveValue(/这是一份用于端到端测试的文本文件。/);
+    await expect(page.getByTestId("text-file-name")).toHaveText("sample-letter.txt");
+
+    await page.route("**/api/textfileprocess", (route) =>
+      route.fulfill({
+        status: 413,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "DOCX content is too large to process" }),
+      })
+    );
+    const rejected = page.waitForResponse("**/api/textfileprocess");
+    await page
+      .getByTestId("text-file-input")
+      .setInputFiles(path.join(__dirname, "..", "fixtures", "sample-table.docx"));
+    expect((await rejected).status()).toBe(413);
+
+    await expect(page.getByTestId("text-input")).toHaveValue(/这是一份用于端到端测试的文本文件。/);
+    await expect(page.getByTestId("text-file-name")).toHaveText("sample-letter.txt");
+    await expect(page.getByTestId("text-file-input")).toHaveValue("");
+    expect(
+      await page.evaluate(() => localStorage.getItem("selectedTextFileName"))
+    ).toBe(JSON.stringify("sample-letter.txt"));
+  });
 });

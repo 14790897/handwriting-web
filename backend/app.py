@@ -178,6 +178,14 @@ def safe_remove_file(file_path, max_retries=3):
     return result
 
 
+def remove_upload_temp_file(file_path):
+    """2026-12-18：删除上传临时文件；失败时留给覆盖 textfileprocess 的定时清理。"""
+    if safe_remove_file(file_path):
+        return True
+    logger.warning(f"上传临时文件暂未删除，将由定时清理处理: {file_path}")
+    return False
+
+
 def safe_save_and_close_image(image, image_path):
     """安全保存并关闭图片，确保文件句柄被释放"""
     try:
@@ -611,13 +619,11 @@ _M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _MATH_TEXT = "{%s}t" % _M_NS
 
 
-def _docx_paragraph_parts(paragraph, refs=None):
-    """2026-12-18：取段落正文文字与文本框块。
+def _docx_paragraph_parts(paragraph, resolve_chunk=None, refs=None):
+    """2026-12-18：取段落正文文字与已渲染的文本框行。
 
-    顺带收进超链接、修订插入与内容控件里的 run；删除修订（w:del / w:moveFrom）、
-    注音（w:rt）与 mc:Fallback 的兼容副本排除。文本框内容（w:txbxContent）不并入
-    段落正文，而是作为块交给调用方递归提取；mc:AlternateContent 按「正文文字 +
-    文本框内容」合并后只选一个分支，避免 Choice 的文本框和 Fallback 的正文各出一份。
+    文本框内容按实际渲染结果判断是否非空，mc:AlternateContent 只选第一个有非空输出
+    （文本 / 注文引用 / 文本框行）的分支；选中分支的文本框行直接复用，分片只读一次。
     refs 不为 None 时，把选中内容里的脚注 / 尾注引用按顺序追加进去。
     """
     from docx.oxml.ns import qn
@@ -638,14 +644,14 @@ def _docx_paragraph_parts(paragraph, refs=None):
         qn("w:endnoteReference"): "endnote",
     }
 
-    def collect(container):
-        parts = []
+    def evaluate(container):
+        text_parts = []
         boxes = []
         found_refs = []
 
-        def extend(result):
+        def merge(result):
             text, result_boxes, result_refs = result
-            parts.append(text)
+            text_parts.append(text)
             boxes.extend(result_boxes)
             found_refs.extend(result_refs)
 
@@ -654,53 +660,58 @@ def _docx_paragraph_parts(paragraph, refs=None):
             if tag in skipped:
                 continue
             if tag == qn("w:t"):
-                parts.append(child.text or "")
+                text_parts.append(child.text or "")
             elif tag == qn("w:tab"):
-                parts.append(" ")
+                text_parts.append(" ")
             elif tag in (qn("w:br"), qn("w:cr")):
-                parts.append("\n")
+                text_parts.append("\n")
             elif tag == qn("w:noBreakHyphen"):
-                parts.append("-")
+                text_parts.append("-")
             elif tag == qn("w:txbxContent"):
-                boxes.append(child)
+                box_lines = []
+                _docx_block_lines(child, box_lines, resolve_chunk, found_refs)
+                _docx_trim_blank_edges(box_lines)
+                boxes.append(box_lines)
             elif tag in ref_tags:
                 note_id = child.get(qn("w:id"))
                 if note_id is not None:
                     found_refs.append((ref_tags[tag], note_id))
             elif tag == _MC_ALTERNATE_CONTENT:
-                candidates = []
-                for branch in list(child):
-                    if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
-                        continue
-                    candidates.append(collect(branch))
+                branches = [
+                    branch
+                    for branch in list(child)
+                    if branch.tag in (_MC_CHOICE, _MC_FALLBACK)
+                ]
                 chosen = None
-                for candidate in candidates:
+                blank_candidate = None
+                for branch in branches:
+                    # 2026-12-18：按实际渲染输出判断分支是否非空，空的文本框 / 空白分片让 Fallback 胜出
+                    candidate = evaluate(branch)
                     text, candidate_boxes, candidate_refs = candidate
-                    # 2026-12-18：只有脚注引用没有文字的分支也算有输出，不能丢掉注文
                     if (
                         text.strip()
                         or candidate_refs
                         or any(
-                            _docx_has_visible_text(box) for box in candidate_boxes
+                            any(line.strip() for line in box)
+                            for box in candidate_boxes
                         )
                     ):
                         chosen = candidate
                         break
+                    if blank_candidate is None and (candidate_boxes or candidate_refs):
+                        blank_candidate = candidate
                 if chosen is None:
-                    # 2026-12-18：两侧都没有可见文字时保留空文本框，维持段落占位的旧行为
-                    chosen = next(
-                        (item for item in candidates if item[1] or item[2]), None
-                    )
+                    chosen = blank_candidate
                 if chosen is not None:
-                    extend(chosen)
+                    merge(chosen)
             elif tag == _MATH_TEXT:
                 # OMML 公式文字（m:t）不在 w:r 里，但走了自有提取器时不该丢掉
-                parts.append(child.text or "")
+                text_parts.append(child.text or "")
             else:
-                extend(collect(child))
-        return "".join(parts), boxes, found_refs
+                merge(evaluate(child))
+        return "".join(text_parts), boxes, found_refs
 
-    text, boxes, found_refs = collect(paragraph)
+    text, boxes, found_refs = evaluate(paragraph)
     if refs is not None:
         refs.extend(found_refs)
     return text, boxes
@@ -755,8 +766,8 @@ def _docx_has_supported_content(node):
     return False
 
 
-def _docx_unwrapped(container, tag):
-    """2026-12-18：按文档顺序取出 container 下的 tag 元素，透明包裹往下拆。"""
+def _docx_unwrap_items(container, tag):
+    """2026-12-18：按文档顺序取出 container 下的 tag 元素与 AlternateContent 候选组。"""
     from docx.oxml.ns import qn
 
     for child in container:
@@ -766,30 +777,113 @@ def _docx_unwrapped(container, tag):
             # 内容控件不只能包正文，也能包整行（w:sdtRow）或整格（w:sdtCell）
             sdt_content = child.find(qn("w:sdtContent"))
             if sdt_content is not None:
-                yield from _docx_unwrapped(sdt_content, tag)
+                yield from _docx_unwrap_items(sdt_content, tag)
         elif child.tag in (qn("w:customXml"), qn("w:ins"), qn("w:moveTo")):
             # customXml 也可能把整行 / 整格包起来，不拆开的话表格会整块消失
-            yield from _docx_unwrapped(child, tag)
+            yield from _docx_unwrap_items(child, tag)
         elif child.tag in (qn("w:del"), qn("w:moveFrom")):
             continue
         elif child.tag == _MC_ALTERNATE_CONTENT:
-            # 2026-12-18：行 / 格级别也按是否有输出选分支，空白 Choice 不能遮住有字的 Fallback
-            blank_candidates = []
-            chosen = None
+            branches = []
             for branch in list(child):
                 if branch.tag not in (_MC_CHOICE, _MC_FALLBACK):
                     continue
-                found = list(_docx_unwrapped(branch, tag))
-                if not found:
-                    continue
-                if any(_docx_has_supported_content(element) for element in found):
-                    chosen = found
+                items = list(_docx_unwrap_items(branch, tag))
+                if items:
+                    branches.append(items)
+            if branches:
+                yield ("alternate", branches)
+
+
+def _docx_emit_cell_items(items, cell_lines_list, resolve_chunk, refs):
+    """2026-12-18：渲染一行里的单元格；AlternateContent 按渲染结果选分支并复用输出。"""
+    from docx.oxml.ns import qn
+
+    for item in items:
+        if isinstance(item, tuple):
+            chosen = None
+            blank_candidate = None
+            for branch_items in item[1]:
+                branch_cells = []
+                branch_refs = []
+                _docx_emit_cell_items(
+                    branch_items, branch_cells, resolve_chunk, branch_refs
+                )
+                # 2026-12-18：空表格 / 空白 altChunk 输出为空时不选 Choice，Fallback 有机会胜出
+                if any(branch_cells) or branch_refs:
+                    chosen = (branch_cells, branch_refs)
                     break
-                blank_candidates.append(found)
-            if chosen is None and blank_candidates:
-                chosen = blank_candidates[0]
-            if chosen:
-                yield from chosen
+                if blank_candidate is None and branch_cells:
+                    blank_candidate = (branch_cells, branch_refs)
+            if chosen is None:
+                chosen = blank_candidate
+            if chosen is not None:
+                cell_lines_list.extend(chosen[0])
+                if refs is not None:
+                    refs.extend(chosen[1])
+            continue
+        tc = item
+        tc_pr = tc.find(qn("w:tcPr"))
+        v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
+        # w:vMerge 不写 val 时默认就是 continue（竖向合并的续格），跳过它免得每行重复一遍
+        if (
+            v_merge is not None
+            and v_merge.get(qn("w:val"), "continue") == "continue"
+        ):
+            continue
+        cell_lines = []
+        _docx_block_lines(tc, cell_lines, resolve_chunk, refs)
+        # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
+        # 再由行渲染按行号把各列拼起来，行不会挤成一行
+        cell_lines = [
+            part.strip() for line in cell_lines for part in line.split("\n")
+        ]
+        # 连续换行会在中间留下空行，它是列对齐的占位，不能丢；
+        # 只有首尾的空行去掉，免得单元格开头/结尾的空段落把整行推偏
+        _docx_trim_blank_edges(cell_lines)
+        cell_lines_list.append(cell_lines)
+
+
+def _docx_render_row(tr, lines, resolve_chunk, refs):
+    from docx.oxml.ns import qn
+
+    cell_lines_list = []
+    _docx_emit_cell_items(
+        _docx_unwrap_items(tr, qn("w:tc")), cell_lines_list, resolve_chunk, refs
+    )
+    row_height = max((len(cell) for cell in cell_lines_list), default=0)
+    for index in range(row_height):
+        parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
+        # 整行都是空占位时不输出，但空占位不会让后面的行往前挪
+        if any(parts):
+            lines.append(" ".join(part for part in parts if part))
+
+
+def _docx_emit_row_items(items, lines, resolve_chunk, refs):
+    """2026-12-18：渲染表格行；AlternateContent 用候选行的实际输出选分支并复用。"""
+    for item in items:
+        if isinstance(item, tuple):
+            chosen = None
+            blank_candidate = None
+            for branch_items in item[1]:
+                branch_lines = []
+                branch_refs = []
+                _docx_emit_row_items(
+                    branch_items, branch_lines, resolve_chunk, branch_refs
+                )
+                if any(line.strip() for line in branch_lines) or branch_refs:
+                    chosen = (branch_lines, branch_refs)
+                    break
+                if blank_candidate is None:
+                    blank_candidate = (branch_lines, branch_refs)
+            if chosen is None:
+                chosen = blank_candidate
+            if chosen is not None:
+                lines.extend(chosen[0])
+                if refs is not None:
+                    refs.extend(chosen[1])
+            continue
+        _docx_render_row(item, lines, resolve_chunk, refs)
 
 
 def _docx_trim_blank_edges(lines):
@@ -810,15 +904,13 @@ def _docx_block_lines(container, lines, resolve_chunk=None, refs=None):
 
     for child in container:
         if child.tag == qn("w:p"):
-            paragraph_text, textboxes = _docx_paragraph_parts(child, refs)
+            paragraph_text, textbox_blocks = _docx_paragraph_parts(
+                child, resolve_chunk, refs
+            )
             # 只承载文本框的段落本身是空的，别再额外输出一个空行
-            if paragraph_text or not textboxes:
+            if paragraph_text or not textbox_blocks:
                 lines.append(paragraph_text)
-            for textbox in textboxes:
-                textbox_lines = []
-                _docx_block_lines(textbox, textbox_lines, resolve_chunk, refs)
-                # 文本框首尾的空段落只是排版占位，去掉免得把内容顶偏
-                _docx_trim_blank_edges(textbox_lines)
+            for textbox_lines in textbox_blocks:
                 lines.extend(textbox_lines)
         elif child.tag == qn("w:sdt"):
             # 块级内容控件会把段落、表格整个包进 w:sdtContent
@@ -846,34 +938,11 @@ def _docx_block_lines(container, lines, resolve_chunk=None, refs=None):
             # 2026-12-18：有些报表/导出系统把正文和表格挂在分片里，document.xml 只有空节点
             _docx_altchunk_lines(child, lines, resolve_chunk)
         elif child.tag == qn("w:tbl"):
-            # 这里直接按 w:tc 取单元格，不用 python-docx 的 row.cells：
+            # 这里直接按 tc 取单元格，不用 python-docx 的 row.cells：
             # 它会把横向合并的格子重复返回，而竖向合并的续格带着空文字也照样返回
-            for tr in _docx_unwrapped(child, qn("w:tr")):
-                cell_lines_list = []
-                for tc in _docx_unwrapped(tr, qn("w:tc")):
-                    tc_pr = tc.find(qn("w:tcPr"))
-                    v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
-                    # w:vMerge 不写 val 时默认就是 continue（竖向合并的续格），
-                    # 文字在上面那个起始格里，跳过它免得每行重复一遍
-                    if v_merge is not None and v_merge.get(qn("w:val"), "continue") == "continue":
-                        continue
-                    cell_lines = []
-                    _docx_block_lines(tc, cell_lines, resolve_chunk, refs)
-                    # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
-                    # 再由下面按行号把各列拼起来，行不会挤成一行
-                    cell_lines = [
-                        part.strip() for line in cell_lines for part in line.split("\n")
-                    ]
-                    # 连续换行会在中间留下空行，它是列对齐的占位，不能丢；
-                    # 只有首尾的空行去掉，免得单元格开头/结尾的空段落把整行推偏
-                    _docx_trim_blank_edges(cell_lines)
-                    cell_lines_list.append(cell_lines)
-                row_height = max((len(cell) for cell in cell_lines_list), default=0)
-                for index in range(row_height):
-                    parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
-                    # 整行都是空占位时不输出，但空占位不会让后面的行往前挪
-                    if any(parts):
-                        lines.append(" ".join(part for part in parts if part))
+            _docx_emit_row_items(
+                _docx_unwrap_items(child, qn("w:tr")), lines, resolve_chunk, refs
+            )
 
 
 def _docx_parse_xml(data):
@@ -1008,16 +1077,19 @@ class _DocxPackage:
         limit = min(self.budget.max_part_bytes, remaining)
         chunks = []
         size = 0
-        with self._zip.open(info) as stream:
-            while True:
-                chunk = stream.read(64 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > limit:
-                    raise _DocxLimitError("DOCX content is too large to process")
-                chunks.append(chunk)
-        self.budget.used += size
+        try:
+            with self._zip.open(info) as stream:
+                while True:
+                    chunk = stream.read(64 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > limit:
+                        raise _DocxLimitError("DOCX content is too large to process")
+                    chunks.append(chunk)
+        finally:
+            # 2026-12-18：即使流在 CRC 校验等处抛错，也按准入 / 已产出字节扣减共享预算
+            self.budget.used += min(limit, max(info.file_size, size))
         return b"".join(chunks)
 
     def _read_content_types(self):
@@ -1265,6 +1337,8 @@ def _html_chunk_lines(data, charset=None):
             super().__init__(convert_charrefs=True)
             self.root = {"tag": "#root", "children": []}
             self.stack = [self.root]
+            # 2026-12-18：tag -> 仍在栈中的下标列表，避免未匹配结束标签反复扫描整个栈
+            self.tag_positions = {}
 
         def _append(self, tag):
             node = {"tag": tag, "children": []}
@@ -1272,13 +1346,29 @@ def _html_chunk_lines(data, charset=None):
             return node
 
         def _nearest(self, tags, lower_bound=0):
-            for index in range(len(self.stack) - 1, lower_bound - 1, -1):
-                if self.stack[index]["tag"] in tags:
-                    return index
-            return -1
+            best = -1
+            for tag in tags:
+                positions = self.tag_positions.get(tag)
+                if not positions:
+                    continue
+                index = positions[-1]
+                if index >= lower_bound and index > best:
+                    best = index
+            return best
 
         def _pop_to(self, index):
+            for node in reversed(self.stack[index:]):
+                tag = node["tag"]
+                positions = self.tag_positions.get(tag)
+                if positions:
+                    positions.pop()
             del self.stack[index:]
+
+        def _push(self, tag):
+            node = self._append(tag)
+            self.stack.append(node)
+            self.tag_positions.setdefault(tag, []).append(len(self.stack) - 1)
+            return node
 
         def handle_starttag(self, tag, attrs):
             tag = tag.lower()
@@ -1300,9 +1390,10 @@ def _html_chunk_lines(data, charset=None):
                 )
                 if section_index != -1:
                     self._pop_to(section_index)
-            node = self._append(tag)
-            if tag not in void_tags:
-                self.stack.append(node)
+            if tag in void_tags:
+                self._append(tag)
+            else:
+                self._push(tag)
 
         def handle_endtag(self, tag):
             tag = tag.lower()
@@ -1331,17 +1422,18 @@ def _html_chunk_lines(data, charset=None):
                 if section_index != -1:
                     self._pop_to(section_index)
                 return
-            for index in range(len(self.stack) - 1, 0, -1):
-                if self.stack[index]["tag"] == tag:
-                    self._pop_to(index)
-                    return
+            positions = self.tag_positions.get(tag)
+            if not positions:
+                return
+            self._pop_to(positions[-1])
 
         def handle_data(self, data):
             self.stack[-1]["children"].append(data)
 
-    def has_block_map(root):
+    def has_block_maps(root):
         # 2026-12-18：显式栈后序遍历，避免超深嵌套（如几千层 span/div）触发 RecursionError
         has_block = {}
+        has_br = {}
         stack = [(root, False)]
         while stack:
             node, expanded = stack.pop()
@@ -1360,12 +1452,21 @@ def _html_chunk_lines(data, charset=None):
                     )
                     for child in node["children"]
                 )
+                has_br[id(node)] = any(
+                    not isinstance(child, str)
+                    and child["tag"] not in ignored_tags
+                    and (
+                        child["tag"] == "br"
+                        or has_br.get(id(child), False)
+                    )
+                    for child in node["children"]
+                )
                 continue
             stack.append((node, True))
             for child in node["children"]:
                 if not isinstance(child, str) and child["tag"] not in ignored_tags:
                     stack.append((child, False))
-        return has_block
+        return has_block, has_br
 
     def inline_text(node):
         parts = []
@@ -1426,7 +1527,7 @@ def _html_chunk_lines(data, charset=None):
     parser.feed(_decode_docx_chunk_text(data, charset))
     parser.close()
 
-    has_block = has_block_map(parser.root)
+    has_block, has_br = has_block_maps(parser.root)
     result = []
 
     def new_sequence_frame(node, mode, out):
@@ -1466,12 +1567,17 @@ def _html_chunk_lines(data, charset=None):
         }
 
     def emit_row_lines(table_frame):
-        cell_lines_list = table_frame["cell_lines_list"]
-        row_height = max((len(cell) for cell in cell_lines_list), default=0)
-        for index in range(row_height):
-            parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
-            if any(parts):
-                table_frame["out"].append(" ".join(part for part in parts if part))
+        # 2026-12-18：按行号建桶，按列顺序收集；避免宽行里为每个输出行重扫所有单元格
+        buckets = []
+        for cell in table_frame["cell_lines_list"]:
+            for index, line in enumerate(cell):
+                if index >= len(buckets):
+                    buckets.extend([] for _ in range(index + 1 - len(buckets)))
+                if line:
+                    buckets[index].append(line)
+        for bucket in buckets:
+            if bucket:
+                table_frame["out"].append(" ".join(bucket))
 
     # 2026-12-18：用显式帧栈代替递归渲染，保留块级断行、嵌套表格按行对齐和单元格内换行
     frames = [new_sequence_frame(parser.root, "blocks", result)]
@@ -1504,6 +1610,7 @@ def _html_chunk_lines(data, charset=None):
                 tag in block_tags
                 or tag in table_part_tags
                 or has_block.get(id(child), False)
+                or (frame["mode"] == "blocks" and has_br.get(id(child), False))
             ):
                 flush_frame(frame)
                 frames.append(new_sequence_frame(child, frame["mode"], frame["out"]))
@@ -1681,6 +1788,10 @@ def _docx_needs_own_extractor(file_path):
     fld_tag = qn("w:fldSimple")
     block_changes = (qn("w:ins"), qn("w:moveTo"))
     skipped = {qn("w:del"), qn("w:moveFrom")}
+    ref_tags = {
+        qn("w:footnoteReference"): "footnote",
+        qn("w:endnoteReference"): "endnote",
+    }
 
     def chosen_alternate(ac):
         branches = [
@@ -1695,9 +1806,15 @@ def _docx_needs_own_extractor(file_path):
 
     with _DocxPackage(file_path) as package:
 
-        def walk(node):
+        def walk(node, refs=None):
             for child in node:
                 if child.tag in skipped:
+                    continue
+                if child.tag in ref_tags:
+                    if refs is not None:
+                        note_id = child.get(qn("w:id"))
+                        if note_id is not None:
+                            refs.append((ref_tags[child.tag], note_id))
                     continue
                 if child.tag in (tbl_tag, altchunk_tag):
                     return True
@@ -1709,7 +1826,7 @@ def _docx_needs_own_extractor(file_path):
                         continue
                     if _docx_has_supported_content(branch):
                         return True
-                    if walk(branch):
+                    if walk(branch, refs):
                         return True
                     continue
                 if child.tag == txbx_tag:
@@ -1728,11 +1845,31 @@ def _docx_needs_own_extractor(file_path):
                 ):
                     # 2026-12-18：块级修订插入/移动 pandoc 会把整段丢掉；行内 w:ins 它自己能读
                     return True
-                if walk(child):
+                if walk(child, refs):
                     return True
             return False
 
-        return walk(package.body)
+        body_refs = []
+        if walk(package.body, body_refs):
+            return True
+        if not body_refs:
+            return False
+        # 2026-12-18：正文只引用普通脚注 / 尾注时 body 可能看起来不需要自有提取器，
+        # 但注文里的 altChunk / 表格等结构 pandoc 也会丢，需要按引用检查注文部件
+        notes = package.load_notes()
+        checked = set()
+        for kind, note_id in body_refs:
+            key = (kind, note_id)
+            if key in checked:
+                continue
+            checked.add(key)
+            entry = notes[kind].get(note_id)
+            if entry is None:
+                continue
+            element, _ = entry
+            if walk(element):
+                return True
+        return False
 
 
 def convert_docx_to_text(docx_file_path):
@@ -2838,7 +2975,8 @@ async def textfileprocess(request: Request, file: UploadFile = File(...)):
         or file.filename.endswith(".rtf")
     ):
         filename = secure_filename(file.filename)
-        filepath = os.path.join(".", "textfileprocess", filename)  # 临时目录
+        # 2026-12-18：每次上传使用独立文件名，延迟清理不会误删后续同名上传
+        filepath = os.path.join(".", "textfileprocess", f"{uuid4().hex}_{filename}")
         content = await file.read()
         with open(filepath, "wb") as f:
             f.write(content)
@@ -2855,15 +2993,16 @@ async def textfileprocess(request: Request, file: UploadFile = File(...)):
                 text = "doc文件暂不支持"
         except _DocxLimitError as e:
             # 2026-12-18：展开体积或嵌套深度超限属于上传内容问题，返回受控 4xx 而不是 500
-            safe_remove_file(filepath)
+            remove_upload_temp_file(filepath)
             return JSONResponse({"error": str(e)}, status_code=e.status_code)
         except Exception as e:
+            remove_upload_temp_file(filepath)
             return JSONResponse(
                 {"error": f"Error reading file: {str(e)}"}, status_code=500
             )
 
         # 删除临时文件
-        safe_remove_file(filepath)
+        remove_upload_temp_file(filepath)
 
         return JSONResponse({"text": text})
 

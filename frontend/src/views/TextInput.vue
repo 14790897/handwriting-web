@@ -59,11 +59,8 @@ export default {
         },
         uploadFile(e) {
             let file = e.target.files[0];
+            if (!file) return;
             this.$emit('manual-input');
-            // 当用户选择了一个新的文本文件时，更新 selectedTextFileName
-            this.selectedTextFileName = e.target.files[0].name;
-            // localStorage.setItem('textFile', JSON.stringify(this.textFile));
-            localStorage.setItem('selectedTextFileName', JSON.stringify(this.selectedTextFileName));
 
             let formData = new FormData();
 
@@ -78,6 +75,9 @@ export default {
                 }
             })
                 .then(response => {
+                    // 上传被接受后才更新并持久化文件名，避免失败时文件名与旧正文错配
+                    this.selectedTextFileName = file.name;
+                    localStorage.setItem('selectedTextFileName', JSON.stringify(this.selectedTextFileName));
                     this.text = response.data.text;
                     //通知HomeView更新text 7.3, 但是如果直接输入文字，这里不会通知父组件7.4
                     this.$emit('childEvent', this.text);
@@ -91,6 +91,9 @@ export default {
                 .catch(error => {
                     console.error(error);
                     this.isLoading = false;
+                    if (this.$refs.textFileInput) {
+                        this.$refs.textFileInput.value = '';
+                    }
                 });
         },
         triggerTextFileInput() {

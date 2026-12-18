@@ -1,8 +1,10 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -1725,10 +1727,313 @@ class DocxExtractTest(unittest.TestCase):
 
         self.assertEqual(read_docx(host_path), "外层")
 
+    def test_paragraph_choice_textbox_altchunk_uses_rendered_output(self):
+        xml = (
+            "<w:p %s %s xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+            "<mc:AlternateContent><mc:Choice Requires='wps'>"
+            "<w:r><w:drawing><wp:inline><wp:extent cx='1' cy='1'/>"
+            "<wp:docPr id='1' name='textbox'/><a:graphic><a:graphicData "
+            "uri='http://schemas.microsoft.com/office/word/2010/wordprocessingShape'>"
+            "<wps:wsp><wps:cNvSpPr txBox='1'/><wps:spPr/><wps:txbx>"
+            "<w:txbxContent><w:altChunk r:id='rIdAlt'/></w:txbxContent>"
+            "</wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline>"
+            "</w:drawing></w:r></mc:Choice>"
+            "<mc:Fallback><w:r><w:t>Preview</w:t></w:r></mc:Fallback>"
+            "</mc:AlternateContent></w:p>" % (nsdecls("w"), _DRAWING_NS)
+        )
+        cases = (
+            (
+                "textbox_chunk_text",
+                b"<html><body><p>\xe6\xa1\x86\xe5\x86\x85\xe5\x88\x86\xe7\x89\x87</p></body></html>",
+                "框内分片",
+            ),
+            (
+                "textbox_chunk_blank",
+                b"<html><body><p>   </p></body></html>",
+                "Preview",
+            ),
+        )
+        for name, html, expected in cases:
+            doc = Document()
+            _append_body_xml(doc, xml)
+            base = self._path(name + "_base.docx")
+            doc.save(base)
+            out = self._path(name + ".docx")
+            _add_zip_part(
+                base,
+                out,
+                "word/chunk.html",
+                html,
+                "text/html",
+                "rIdAlt",
+                _AFCHUNK_REL_TYPE,
+            )
+            with patch.object(
+                app, "_html_chunk_lines", wraps=app._html_chunk_lines
+            ) as render_html:
+                self.assertEqual(read_docx(out), expected)
+            self.assertEqual(render_html.call_count, 1)
+
+    def test_row_and_cell_choice_altchunk_uses_rendered_output(self):
+        doc = Document()
+        xml = (
+            "<w:tbl %s xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' "
+            "xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc><w:altChunk r:id='rIdBlank'/></w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>行回退</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc><w:altChunk r:id='rIdText'/></w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>不该输出</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<w:tr>"
+            "<w:tc><w:p><w:r><w:t>外格</w:t></w:r></w:p></w:tc>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tc><w:altChunk r:id='rIdBlank'/></w:tc></mc:Choice>"
+            "<mc:Fallback><w:tc><w:p><w:r><w:t>格回退</w:t></w:r></w:p></w:tc></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tc><w:altChunk r:id='rIdText'/></w:tc></mc:Choice>"
+            "<mc:Fallback><w:tc><w:p><w:r><w:t>不该输出</w:t></w:r></w:p></w:tc></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "</w:tr></w:tbl>" % nsdecls("w")
+        )
+        _append_body_xml(doc, xml)
+        base = self._path("row_cell_chunk_base.docx")
+        doc.save(base)
+        blank_html = b"<html><body>   <p> </p></body></html>"
+        text_html = (
+            b"<html><body><p>"
+            + "分片文字".encode("utf-8")
+            + b"</p></body></html>"
+        )
+        step = self._path("row_cell_chunk_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/blank.html",
+            blank_html,
+            "text/html",
+            "rIdBlank",
+            _AFCHUNK_REL_TYPE,
+        )
+        out = self._path("row_cell_chunk.docx")
+        _add_zip_part(
+            step,
+            out,
+            "word/text.html",
+            text_html,
+            "text/html",
+            "rIdText",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        with patch.object(
+            app, "_html_chunk_lines", wraps=app._html_chunk_lines
+        ) as render_html:
+            self.assertEqual(
+                read_docx(out),
+                "行回退\n分片文字\n外格 格回退 分片文字",
+            )
+        rendered = [call.args[0] for call in render_html.call_args_list]
+        self.assertEqual(
+            sum(1 for data in rendered if b"\xe5\x88\x86\xe7\x89\x87\xe6\x96\x87\xe5\xad\x97" in data),
+            2,
+        )
+        self.assertEqual(
+            sum(1 for data in rendered if b"<p> </p>" in data),
+            2,
+        )
+
+    def test_altchunk_limit_error_propagates_from_branch_selection(self):
+        doc = Document()
+        _append_body_xml(
+            doc,
+            "<w:tbl %s xmlns:mc='http://schemas.openxmlformats.org/markup-compatibility/2006' "
+            "xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships'>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc><w:altChunk r:id='rIdAlt'/></w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>预览</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback>"
+            "</mc:AlternateContent></w:tbl>" % nsdecls("w"),
+        )
+        base = self._path("chunk_limit_base.docx")
+        doc.save(base)
+        out = self._path("chunk_limit.docx")
+        _add_zip_part(
+            base,
+            out,
+            "word/chunk.html",
+            b"<html><body><p>x</p></body></html>",
+            "text/html",
+            "rIdAlt",
+            _AFCHUNK_REL_TYPE,
+        )
+
+        with patch.object(
+            app,
+            "_html_chunk_lines",
+            side_effect=app._DocxLimitError("DOCX content is too large to process"),
+        ):
+            with self.assertRaises(app._DocxLimitError):
+                read_docx(out)
+
+    def test_notes_with_altchunk_route_to_own_extractor(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        paragraph = doc.add_paragraph("带注")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("note_routing_base.docx")
+        doc.save(base)
+        step = self._path("note_routing_step.docx")
+        _add_zip_part(
+            base,
+            step,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注前</w:t></w:r></w:p>"
+                "<w:altChunk xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships' "
+                "r:id='rIdNoteChunk'/></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        out = self._path("note_routing.docx")
+        _add_zip_part(
+            step,
+            out,
+            "word/note_chunk.html",
+            b"<html><body><p>\xe8\x84\x9a\xe6\xb3\xa8\xe5\x88\x86\xe7\x89\x87</p></body></html>",
+            "text/html",
+            "rIdNoteChunk",
+            _AFCHUNK_REL_TYPE,
+            rels_path="word/_rels/footnotes.xml.rels",
+            target="note_chunk.html",
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc,
+            "convert_file",
+            side_effect=AssertionError("注文 altChunk 不应调用 pandoc"),
+        ) as convert:
+            self.assertEqual(
+                convert_docx_to_text(out),
+                "正文\n带注\n[1] 脚注前\n脚注分片",
+            )
+        convert.assert_not_called()
+
+    def test_plain_notes_stay_on_pandoc_path(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        paragraph = doc.add_paragraph("带注")
+        paragraph._p.append(
+            parse_xml("<w:r %s><w:footnoteReference w:id='2'/></w:r>" % nsdecls("w"))
+        )
+        base = self._path("plain_note_base.docx")
+        doc.save(base)
+        out = self._path("plain_note.docx")
+        _add_zip_part(
+            base,
+            out,
+            "word/footnotes.xml",
+            _footnotes_xml(
+                "<w:footnote w:id='2'><w:p><w:r><w:t>脚注内容</w:t></w:r></w:p></w:footnote>"
+            ),
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+
+        with patch.object(app, "_pandoc_available", True), patch.object(
+            app.pypandoc, "convert_file", return_value="pandoc 结果"
+        ) as convert:
+            self.assertEqual(convert_docx_to_text(out), "pandoc 结果")
+        convert.assert_called_once()
+
+    def test_failed_part_read_is_charged_to_budget(self):
+        doc = Document()
+        doc.add_paragraph("正文")
+        base = self._path("bad_crc_base.docx")
+        doc.save(base)
+        step = self._path("bad_crc_step.docx")
+        footnotes = _footnotes_xml(
+            "<w:footnote w:id='2'><w:p><w:r><w:t>CRC_BAD_MARKER</w:t></w:r></w:p></w:footnote>"
+        )
+        _add_zip_part(
+            base,
+            step,
+            "word/footnotes.xml",
+            footnotes,
+            _FOOTNOTES_CONTENT_TYPE,
+            "rIdFootnotes",
+            _FOOTNOTES_REL_TYPE,
+        )
+        entries = _read_zip_entries(step)
+        stored = self._path("bad_crc.docx")
+        with zipfile.ZipFile(stored, "w", zipfile.ZIP_STORED) as zout:
+            for name, data in entries.items():
+                zout.writestr(name, data)
+        raw = Path(stored).read_bytes()
+        marker = b"CRC_BAD_MARKER"
+        index = raw.find(marker)
+        self.assertNotEqual(index, -1)
+        Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
+
+        with app._DocxPackage(stored) as package:
+            package._read_rels(package.main_part)
+            before = package.budget.used
+            notes = package.load_notes()
+            charged = package.budget.used - before
+        self.assertEqual(notes, {"footnote": {}, "endnote": {}})
+        self.assertGreaterEqual(charged, len(entries["word/footnotes.xml"]))
+
+    def test_inline_wrapper_br_preserves_paragraph_breaks(self):
+        self.assertEqual(
+            app._html_chunk_lines(b"<p>A<span><br></span>B</p>"), ["A", "B"]
+        )
+        self.assertEqual(
+            app._html_chunk_lines(b"<p>A<span><em><br></em></span>B</p>"),
+            ["A", "B"],
+        )
+        self.assertEqual(
+            app._html_chunk_lines(
+                b"<table><tr><td>A<span><br></span>B</td></tr></table>"
+            ),
+            ["A B"],
+        )
+
+    def test_unmatched_end_tags_are_bounded(self):
+        start = time.monotonic()
+        html = (b"<span>" * 8000) + b"ok" + (b"</b>" * 8000)
+        self.assertEqual(app._html_chunk_lines(html), ["ok"])
+        self.assertEqual(app._html_chunk_lines(b"<td>" * 8000), [])
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_html_wide_row_with_multiline_cell_aligns_in_column_order(self):
+        cell_count = 1000
+        html = (
+            "<table><tr>"
+            + "<td>x</td>" * cell_count
+            + "<td><p>L1</p><p>L2</p><p>L3</p></td></tr></table>"
+        ).encode("utf-8")
+
+        self.assertEqual(
+            app._html_chunk_lines(html),
+            [" ".join(["x"] * cell_count + ["L1"]), "L2", "L3"],
+        )
+
     def test_textfileprocess_returns_413_for_limit_error(self):
         from starlette.datastructures import UploadFile
         from starlette.requests import Request
 
+        upload_dir = Path(self.tmpdir) / "textfileprocess"
+        upload_dir.mkdir()
+        previous_cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        self.addCleanup(os.chdir, previous_cwd)
         doc = Document()
         doc.add_paragraph("正文")
         path = self._path("endpoint_limit.docx")
@@ -1754,7 +2059,48 @@ class DocxExtractTest(unittest.TestCase):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
         self.assertIn("too large", json.loads(response.body)["error"])
-        self.assertFalse(Path("textfileprocess/limit.docx").exists())
+        self.assertEqual(list(upload_dir.iterdir()), [])
+
+    def test_textfileprocess_failed_cleanup_uses_unique_path_and_scheduled_sweep(self):
+        from starlette.datastructures import UploadFile
+        from starlette.requests import Request
+
+        upload_dir = Path(self.tmpdir) / "textfileprocess"
+        upload_dir.mkdir()
+        (Path(self.tmpdir) / "temp").mkdir()
+        previous_cwd = os.getcwd()
+        os.chdir(self.tmpdir)
+        self.addCleanup(os.chdir, previous_cwd)
+        doc = Document()
+        doc.add_paragraph("正文")
+        path = self._path("endpoint_failed_cleanup.docx")
+        doc.save(path)
+        upload = UploadFile(
+            filename="limit.docx", file=io.BytesIO(Path(path).read_bytes())
+        )
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/textfileprocess",
+                "headers": [],
+                "client": ("testclient", 12345),
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "query_string": b"",
+            }
+        )
+        with patch.object(app, "_pandoc_available", False), patch.object(
+            app, "_DOCX_MAX_PART_BYTES", 10
+        ), patch.object(app, "safe_remove_file", return_value=False):
+            response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
+        self.assertEqual(response.status_code, 413)
+        left = list(upload_dir.iterdir())
+        self.assertEqual(len(left), 1)
+        self.assertTrue(left[0].name.endswith("_limit.docx"))
+        self.assertNotEqual(left[0].name, "limit.docx")
+        app.schedule_clean.clear_temp_dir()
+        self.assertEqual(list(upload_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

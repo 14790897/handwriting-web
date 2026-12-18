@@ -5,8 +5,10 @@ import os
 import threading
 
 def clear_temp_dir():
-    temp_dir = './temp'
-    if os.path.exists(temp_dir):
+    # 2026-12-18：同时清理上传接口的临时目录，删除失败的上传文件留给这里重试
+    for temp_dir in ('./temp', './textfileprocess'):
+        if not os.path.exists(temp_dir):
+            continue
         for filename in os.listdir(temp_dir):
             file_path = os.path.join(temp_dir, filename)
             try:
