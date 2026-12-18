@@ -724,19 +724,22 @@ def _docx_has_visible_text(node, skip_fallback=True):
             and current.text.strip()
         ):
             return True
+        if current.tag == qn("w:noBreakHyphen"):
+            return True
         pending.extend(current)
     return False
 
 
 def _docx_has_supported_content(node):
-    """2026-12-18：分支里是否有会被自有提取器输出的内容（可见正文 / 表格 / altChunk / 注文引用）。"""
+    """2026-12-18：分支里是否有会被自有提取器输出的内容（可见正文 / altChunk / 注文引用）。"""
     from docx.oxml.ns import qn
 
     if _docx_has_visible_text(node, skip_fallback=False):
         return True
     skipped = {qn("w:del"), qn("w:moveFrom")}
+    # 2026-12-18：表格本身不算输出——空的嵌套 w:tbl 会让行/格 AlternateContent 选中空 Choice、
+    # 遮住有文字的 Fallback；表格里的可见文字、注文引用或 altChunk 会被上面的检查命中
     content_tags = {
-        qn("w:tbl"),
         qn("w:altChunk"),
         qn("w:footnoteReference"),
         qn("w:endnoteReference"),

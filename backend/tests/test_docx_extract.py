@@ -912,6 +912,58 @@ class DocxExtractTest(unittest.TestCase):
             "回退行\n外格 回退格",
         )
 
+    def test_empty_nested_table_choice_falls_back_to_fallback(self):
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        empty_table = (
+            "<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>"
+        )
+        selected_table = (
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>嵌套选中</w:t></w:r></w:p>"
+            "</w:tc></w:tr></w:tbl>"
+        )
+        cell_selected_table = (
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>格嵌套选中</w:t></w:r></w:p>"
+            "</w:tc></w:tr></w:tbl>"
+        )
+        doc = Document()
+        xml = (
+            "<w:tbl %s %s>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc>%s</w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>行回退</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tr><w:tc>%s</w:tc></w:tr></mc:Choice>"
+            "<mc:Fallback><w:tr><w:tc><w:p><w:r><w:t>不该输出</w:t></w:r></w:p></w:tc></w:tr></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<w:tr>"
+            "<w:tc><w:p><w:r><w:t>外格</w:t></w:r></w:p></w:tc>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tc>%s</w:tc></mc:Choice>"
+            "<mc:Fallback><w:tc><w:p><w:r><w:t>格回退</w:t></w:r></w:p></w:tc></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "<mc:AlternateContent>"
+            "<mc:Choice Requires='wps'><w:tc>%s</w:tc></mc:Choice>"
+            "<mc:Fallback><w:tc><w:p><w:r><w:t>不该输出</w:t></w:r></w:p></w:tc></mc:Fallback>"
+            "</mc:AlternateContent>"
+            "</w:tr></w:tbl>"
+        ) % (
+            nsdecls("w"),
+            mc,
+            empty_table,
+            selected_table,
+            empty_table,
+            cell_selected_table,
+        )
+        _append_body_xml(doc, xml)
+        path = self._path("empty_nested_table_choice.docx")
+        doc.save(path)
+
+        self.assertEqual(
+            read_docx(path),
+            "行回退\n嵌套选中\n外格 格回退 格嵌套选中",
+        )
+
     def test_paragraph_alternate_content_does_not_duplicate_textbox_and_fallback(self):
         doc = Document()
         xml = (
