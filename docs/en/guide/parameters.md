@@ -20,8 +20,8 @@ folded away under "More".
 | Left Margin | `50` | Distance to the left edge. |
 | Right Margin | `50` | Distance to the right edge; `>>>` right-alignment measures from here too. |
 | Word Spacing | `1` | Extra gap between characters. |
-| Width | `2481` | Paper width. Mutually exclusive with a background image. |
-| Height | `3507` | Paper height. Mutually exclusive with a background image. |
+| Width | `2481` | Paper width. Mutually exclusive with a background image; this default is used when width is empty. |
+| Height | `3507` | Paper height. Mutually exclusive with a background image; when empty, the page is cropped to the text (and paginated beyond this height). |
 
 `2481 × 3507` is A4 at 300 DPI, and the defaults are sized around A4.
 

@@ -36,6 +36,8 @@ They are mutually exclusive: give a width and height and you get generated paper
 image and it is used as the base. To switch, clear the other one first (the background image has an
 ✕ in its top-right corner).
 
+Clearing both dimensions with no background image fits the page to your text (default width 2481 px).
+
 ## There are rules on the generated paper and I don't want them
 
 Uncheck **"Add underline"**. Auto-generated paper obeys the same toggle — turn it off for plain white.

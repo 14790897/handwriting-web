@@ -14,6 +14,9 @@
                     accept=".doc,.docx,.pdf,.txt,.rtf" style="display: none;" />
             </label>
         </div>
+        <div v-if="uploadError" class="upload-error" role="alert" data-testid="text-upload-error">
+            {{ uploadError }}
+        </div>
 
         <div v-if="isLoading" class="loader">{{ $t('message.loading') }}...</div>
     </div>
@@ -21,6 +24,9 @@
 
 
 <script>
+// 2026-12-18：上传请求编号放在模块级，切换布局重建组件后仍以最新一次选择为准
+let latestUploadRequestId = 0;
+
 export default {
     name: 'TextInput',
     emits: ['childEvent', 'manual-input'],
@@ -30,6 +36,7 @@ export default {
             text: '',
             isLoading: false,
             selectedTextFileName: '',
+            uploadError: '',
         }
     },
     //当输入框的值发生变化时，通知HomeView更新text_handwriting 7.4
@@ -55,15 +62,17 @@ export default {
         },
         replaceText(value) {
             this.text = typeof value === 'string' ? value : '';
-            localStorage.setItem('text', JSON.stringify(this.text));
+            try {
+                localStorage.setItem('text', JSON.stringify(this.text));
+            } catch (error) {
+                console.error('保存正文到本地存储失败:', error);
+            }
         },
         uploadFile(e) {
             let file = e.target.files[0];
-            this.$emit('manual-input');
-            // 当用户选择了一个新的文本文件时，更新 selectedTextFileName
-            this.selectedTextFileName = e.target.files[0].name;
-            // localStorage.setItem('textFile', JSON.stringify(this.textFile));
-            localStorage.setItem('selectedTextFileName', JSON.stringify(this.selectedTextFileName));
+            if (!file) return;
+            const requestId = ++latestUploadRequestId;
+            this.uploadError = '';
 
             let formData = new FormData();
 
@@ -78,20 +87,72 @@ export default {
                 }
             })
                 .then(response => {
-                    this.text = response.data.text;
+                    // 2026-12-18：只有最新一次上传才能提交结果，旧请求晚到不能覆盖新选择
+                    if (requestId !== latestUploadRequestId) return;
+                    const acceptedText = response.data.text;
+                    const acceptedFileName = file.name;
+                    // 2026-12-18：上传被接受后才更新并持久化文件名，避免失败时文件名与旧正文错配
+                    this.selectedTextFileName = acceptedFileName;
+                    this.text = acceptedText;
+                    this.uploadError = '';
+                    this.persistAcceptedUpload(acceptedText, acceptedFileName);
                     //通知HomeView更新text 7.3, 但是如果直接输入文字，这里不会通知父组件7.4
                     this.$emit('childEvent', this.text);
-                    // 使用与 HomeView 一致的键名存储
-                    localStorage.setItem('text', JSON.stringify(this.text));
+                    // 2026-12-18：上传被接受后才清空书信排版撤销备份，失败的上传不改动现有状态
+                    this.$emit('manual-input');
                     // 切换新旧版布局会重建本组件：上传途中被重建时上面的 $emit 会被 Vue 丢弃
-                    //（实例已卸载），所以再广播一次，让 HomeView 把结果交给当前活着的输入框
-                    window.dispatchEvent(new CustomEvent('handwriting-text-loaded', { detail: this.text }));
+                    //（实例已卸载），所以再广播一次，把新正文和新文件名一起交给当前活着的输入框
+                    window.dispatchEvent(new CustomEvent('handwriting-text-loaded', {
+                        detail: { text: acceptedText, fileName: acceptedFileName }
+                    }));
                     this.isLoading = false;
                 })
                 .catch(error => {
+                    // 2026-12-18：旧请求的失败也不得改动当前上传状态、提示或文件选择器
+                    if (requestId !== latestUploadRequestId) return;
                     console.error(error);
+                    this.uploadError = this.getUploadErrorMessage(error);
                     this.isLoading = false;
+                    if (this.$refs.textFileInput) {
+                        this.$refs.textFileInput.value = '';
+                    }
                 });
+        },
+        persistAcceptedUpload(text, fileName) {
+            // 2026-12-18：本地存储写满或失败时回滚两个键，仍继续完成界面交接
+            let previousText = null;
+            let previousFileName = null;
+            try {
+                previousText = localStorage.getItem('text');
+                previousFileName = localStorage.getItem('selectedTextFileName');
+                localStorage.setItem('text', JSON.stringify(text));
+                localStorage.setItem('selectedTextFileName', JSON.stringify(fileName));
+            } catch (error) {
+                console.error('保存上传结果到本地存储失败:', error);
+                try {
+                    if (previousText === null) localStorage.removeItem('text');
+                    else localStorage.setItem('text', previousText);
+                    if (previousFileName === null) localStorage.removeItem('selectedTextFileName');
+                    else localStorage.setItem('selectedTextFileName', previousFileName);
+                } catch (rollbackError) {
+                    console.error('恢复本地存储失败:', rollbackError);
+                }
+            }
+        },
+        getUploadErrorMessage(error) {
+            const response = error && error.response;
+            const status = response && response.status;
+            const data = response && response.data;
+            const detail = typeof data === 'string'
+                ? data
+                : (data && typeof data.error === 'string' ? data.error : '');
+            if (status === 400 && /too deep|nesting/i.test(detail)) {
+                return this.$t('message.textUploadTooDeep');
+            }
+            if (status === 413 || /too large|too complex/i.test(detail)) {
+                return this.$t('message.textUploadTooLarge');
+            }
+            return this.$t('message.textUploadFailed');
         },
         triggerTextFileInput() {
             this.$refs.textFileInput.click();
@@ -148,6 +209,12 @@ export default {
 
 .file_select_container span{
     font-size: 0.9rem;
+}
+
+.upload-error {
+    color: #dc3545;
+    font-size: 0.9rem;
+    line-height: 1.45;
 }
 
 .loader {

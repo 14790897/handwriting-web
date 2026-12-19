@@ -25,7 +25,7 @@ parameters, lay it out, then export a zip of PNGs or a PDF.
 - **Background image**
 
     Upload your own background. Without one, just give a width and height and the app
-    generates ruled paper for you.
+    generates ruled paper for you; leave both empty to fit the page to your text instead.
 
 - **Tunable parameters**
 

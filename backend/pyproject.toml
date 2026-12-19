@@ -11,7 +11,7 @@ fastapi = "*"
 uvicorn = {extras = ["standard"], version = "*"}
 python-multipart = "*"
 slowapi = "*"
-handrightbeta = "8.7.0"
+handrightbeta = "8.7.1"
 pillow = "10.2.0"
 opencv-python = "4.8.0.74"
 numpy = "1.25.0"

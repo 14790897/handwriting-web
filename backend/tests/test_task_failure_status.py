@@ -1,9 +1,9 @@
 """业务错误必须把任务标成 failed，并带上可以直接展示的错误信息。
 
-回归 #70：generate_handwriting_impl 对「缺背景图」「CPU 过高」「非法图片」这类业务
-错误返回的是 JSONResponse（400/429），并不是抛异常。run_generation_task 以前不看
-状态码就写 completed，前端把它当成功、再去拉 result 只拿到笼统失败，用户看不到
-真实原因。结果接口本来就有 failed 分支，所以这里只要把状态标对即可。
+回归 #70：generate_handwriting_impl 对「非法图片」「CPU 过高」这类业务错误返回的是
+JSONResponse（400/429），并不是抛异常。run_generation_task 以前不看状态码就写
+completed，前端把它当成功、再去拉 result 只拿到笼统失败，用户看不到真实原因。
+结果接口本来就有 failed 分支，所以这里只要把状态标对即可。
 """
 
 import asyncio
@@ -47,10 +47,10 @@ class GenerationTaskFailureStatusTests(unittest.TestCase):
         app_module.pop_generation_task(self.task_id)
 
     def test_business_error_marks_task_failed(self):
-        """缺背景图这类 400 必须变成 failed，而不是 completed。"""
+        """业务错误这类 400 必须变成 failed，而不是 completed。"""
         _run_generation(
             JSONResponse(
-                {"status": "error", "message": "Missing required field: background_image"},
+                {"status": "error", "message": "Invalid image format"},
                 status_code=400,
             ),
             self.task_id,
@@ -58,9 +58,7 @@ class GenerationTaskFailureStatusTests(unittest.TestCase):
 
         task = app_module.get_generation_task(self.task_id)
         self.assertEqual(task["status"], "failed")
-        self.assertEqual(
-            task["error_message"], "Missing required field: background_image"
-        )
+        self.assertEqual(task["error_message"], "Invalid image format")
         self.assertEqual(task["response_status_code"], 400)
         # 失败时不该落结果文件：结果接口的 failed 分支只读 error_message
         self.assertIsNone(task["result_file_path"])

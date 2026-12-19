@@ -68,6 +68,11 @@ const messages = {
       text: "Text",
       enterText: "Please enter the text to be converted",
       orUploadDocument: "or upload a document file",
+      textUploadTooLarge:
+        "Upload failed: the document content is too large or too complex. Please simplify its tables or images and try again.",
+      textUploadTooDeep:
+        "Upload failed: the document is nested too deeply. Please reduce nested tables or text boxes and try again.",
+      textUploadFailed: "Upload failed. Please check the file and try again.",
       preview: "Preview",
       loadSettings: "Load Settings",
       saveSettings: "Save Settings",
@@ -81,6 +86,10 @@ const messages = {
       generateFullHandwritingImage: "Generate Full Handwriting Image",
       generatePdf: "Generate PDF",
       previewImage: "Preview Handwrite Image",
+      webMcpGenerating: "AI is generating a handwriting preview…",
+      webMcpTaskSubmitted: "Task submitted, generating… (Task ID: {taskId})",
+      webMcpPreviewLoaded: "AI has generated the handwriting preview.",
+      webMcpFailed: "AI generation failed. See the agent's message for details.",
       fileDownloaded: "File downloaded.",
       fileDownloadedBrowserHint:
         "File downloaded. You can find it in your browser's downloads folder.",
@@ -112,6 +121,8 @@ const messages = {
       transparentBackground: "Transparent background (strokes only)",
       transparentBackgroundHint:
         "Drops the paper and ruled lines so the PNG only keeps the strokes, ready to be composited onto another image. PNG export only; PDF export is unaffected.",
+      autoPageSizeHint:
+        "Leave width and height empty to crop the page to the text (default width 2481 px); longer text is paginated as usual.",
       email: "Email",
       feedback: "Feedback",
       introduce: "Introduce",
@@ -183,6 +194,9 @@ const messages = {
       text: "文字",
       enterText: "请输入要转换的文字",
       orUploadDocument: "或者上传一个文档文件",
+      textUploadTooLarge: "上传失败：文档内容过大或结构过于复杂，请精简表格、图片或嵌套内容后重试。",
+      textUploadTooDeep: "上传失败：文档嵌套层级过深，请减少表格或文本框嵌套后重试。",
+      textUploadFailed: "上传失败，请检查文件后重试。",
       preview: "预览",
       loadSettings: "载入设置",
       saveSettings: "保存设置",
@@ -196,6 +210,10 @@ const messages = {
       generateFullHandwritingImage: "生成完整手写图片",
       generatePdf: "生成pdf",
       previewImage: "预览手写图像",
+      webMcpGenerating: "AI 正在生成手写预览…",
+      webMcpTaskSubmitted: "任务已提交，正在生成中（Task ID: {taskId}）…",
+      webMcpPreviewLoaded: "AI 已生成手写预览图。",
+      webMcpFailed: "AI 生成失败，具体原因请查看助手返回的信息。",
       fileDownloaded: "文件已下载。",
       fileDownloadedBrowserHint: "文件已下载，请在浏览器的「下载」文件夹中查看。",
       downloadSavedTo: "文件已保存到：",
@@ -223,6 +241,7 @@ const messages = {
       transparentBackground: "透明背景（只导出文字）",
       transparentBackgroundHint:
         "去掉纸张和横线，只保留笔迹，方便叠加到其他图片上。仅对 PNG 导出生效，导出 PDF 时不生效。",
+      autoPageSizeHint: "宽度和高度都留空时，页面会按文字内容自动裁切（默认宽度 2481 像素）；内容超过一页时照常分页。",
       email: "邮箱",
       feedback: "反馈",
       introduce: "介绍",

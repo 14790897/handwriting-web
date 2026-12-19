@@ -9,6 +9,11 @@
     <meta name="author" content="handwrite.14790897.xyz">
     <meta name="robots" content="index, follow">
 
+    <!-- WebMCP origin trial：构建时配置 VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN 才注入（见 AGENTS.md） -->
+    <% if (typeof VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN !== "undefined" && VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN) { %>
+    <meta http-equiv="origin-trial" content="<%= VUE_APP_WEBMCP_ORIGIN_TRIAL_TOKEN %>">
+    <% } %>
+
     <!-- Open Graph / Facebook -->
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://handwrite.sixiangjia.de/">

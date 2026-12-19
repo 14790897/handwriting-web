@@ -178,6 +178,39 @@ def safe_remove_file(file_path, max_retries=3):
     return result
 
 
+def remove_upload_temp_file(file_path):
+    """2026-12-18：删除上传临时文件；失败时标记为延迟清理，避免定时清理误删进行中的上传。"""
+    if safe_remove_file(file_path):
+        return True
+    try:
+        # 2026-12-18：请求已完成但文件暂时删不掉时先清空内容，避免延迟删除积压占用磁盘
+        if os.path.isfile(file_path):
+            with open(file_path, "wb"):
+                pass
+    except OSError as exc:
+        logger.warning(f"清空延迟清理的上传临时文件失败: {file_path}: {exc}")
+    try:
+        schedule_clean.defer_upload_cleanup(file_path)
+    except OSError as exc:
+        logger.warning(f"标记上传临时文件延迟清理失败: {file_path}: {exc}")
+    logger.warning(f"上传临时文件暂未删除，将由定时清理处理: {file_path}")
+    return False
+
+
+def extract_uploaded_text(file_path, original_filename):
+    """2026-12-18：从上传临时文件提取正文；由接口放到工作者线程执行避免阻塞事件循环。"""
+    if original_filename.endswith(".docx"):
+        return convert_docx_to_text(file_path)
+    if original_filename.endswith(".pdf"):
+        return read_pdf(file_path)
+    if original_filename.endswith(".txt") or original_filename.endswith(".rtf"):
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    if original_filename.endswith(".doc"):
+        return "doc文件暂不支持"
+    return "读取失败"
+
+
 def safe_save_and_close_image(image, image_path):
     """安全保存并关闭图片，确保文件句柄被释放"""
     try:
@@ -486,6 +519,32 @@ app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 
+# 2026-11-30 issue #115：没有背景图、也没填宽高时，按文字实际内容自动裁切页面。
+# 宽度沿用前端默认页宽（A4 @300dpi 的比例）；高度 = 行数 × 行距 + 上下边距，
+# 超过 AUTO_PAGE_MAX_HEIGHT 就退回整页排版，由 handright 正常分页，
+# 避免长文本生成一张几万像素高的巨图。
+# 这两个值必须与 frontend/src/utils/pageLimit.mjs 里页数估算的缺省值保持一致。
+AUTO_PAGE_DEFAULT_WIDTH = 2481
+AUTO_PAGE_MAX_HEIGHT = 3507
+
+
+def parse_page_dimension(value) -> Optional[int]:
+    """把表单里的宽/高解析成整数；空串、None 与非法值都按“未提供”处理。
+
+    2026-11-30 issue #115：宽高解析现在早于分支执行，背景图路径根本不用宽高，
+    不能因为客户端顺手传了非法值就让任务失败（旧代码只在这条路径用得到宽高时才解析）。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 # 创建一个新的白色图片，并添加间隔的线条作为背景
 def create_notebook_image(
     width,
@@ -498,6 +557,7 @@ def create_notebook_image(
     font_size,
     isUnderlined,
     transparent=False,
+    include_last_rule=False,
 ):
     if transparent:
         # 透明导出只要笔画：纸张连同横线都不要，整张画布 alpha 为 0
@@ -510,119 +570,72 @@ def create_notebook_image(
         # todo  这个距离的原理不清楚7.15
         y = top_margin + line_spacing  # 开始的y坐标设为顶部边距加字体大小
         # bottom_margin -= line_spacing
-        while (
-            y < height - bottom_margin
-        ):  # 当y坐标小于（图片高度-底部边距）时，继续画线
-            draw.line((left_margin, y, width - right_margin, y), fill="black")
+        # 2026-11-30 issue #115：自动裁切时高度正好是「行数×行距+上下边距」，
+        # 最后一行横线恰好落在 height - bottom_margin 上；严格小于会把它漏掉，
+        # 单行页甚至一条横线都没有。只有自动裁切路径打开这个开关，显式尺寸行为不变。
+        last_rule = height - bottom_margin
+        if include_last_rule:
+            # 下边距为 0 时最后一条线正好落在 height 上，最后一行像素是 height-1；
+            # 边界本身留在 height，绘制坐标再夹进图片内。
+            last_rule = min(last_rule, height)
+        while y < last_rule or (include_last_rule and y == last_rule):
+            rule_y = min(y, height - 1) if include_last_rule else y
+            draw.line((left_margin, rule_y, width - right_margin, rule_y), fill="black")
             y += line_spacing  # 每次循环，y坐标增加行间距
         # draw.line((left_margin, y, width - right_margin, y), fill="black")
     return image
 
 
-def _docx_paragraph_text(paragraph):
-    """取 w:p 元素的文字，顺带收进超链接与修订插入里的 run。
+def create_handwriting_template(background, font, data, transparent_background):
+    """按表单参数构造 handright 模板。
 
-    2026-10-21：python-docx 0.8.11 的 paragraph.text 只认段落的直属 w:r，
-    w:hyperlink / w:ins 里的文字会被整段丢掉（一份带链接的文档会少字且不报错），
-    这里按文档顺序把它们的文字一并取出。
+    2026-11-30 issue #115：自动高度需要先用一个“一行高”的模板量行数、再用正式
+    尺寸的模板渲染，所以把构造逻辑抽出来，两处共用同一套参数。
     """
-    from docx.oxml.ns import qn
-
-    def run_text(run):
-        parts = []
-        for node in run:
-            if node.tag == qn("w:t"):
-                parts.append(node.text or "")
-            elif node.tag == qn("w:tab"):
-                parts.append(" ")
-            elif node.tag in (qn("w:br"), qn("w:cr")):
-                parts.append("\n")
-        return "".join(parts)
-
-    inline_wrappers = tuple(
-        qn(tag) for tag in ("w:hyperlink", "w:ins", "w:smartTag", "w:sdt", "w:fldSimple")
+    return Template(
+        background=background,
+        font=font,
+        # 透明画布是 RGBA，handright 按通道数推出的默认 fill 是 (0, 0, 0, 0)，
+        # 笔画会完全透明，这里显式给不透明的黑色
+        fill=(0, 0, 0, 255) if transparent_background else None,
+        line_spacing=int(data["line_spacing"]),  # + int(data["font_size"])
+        # fill=ast.literal_eval(data["fill"])[:3],  # Ignore the alpha value
+        # fill=(0),#如果feel是只有一个颜色的话那么在改变墨水的时候会导致R变化而GB不变化,颜色会变红 9.17
+        left_margin=int(data["left_margin"]),
+        top_margin=int(data["top_margin"]),
+        right_margin=int(data["right_margin"]) - int(data["word_spacing"]) * 2,
+        bottom_margin=int(data["bottom_margin"]),
+        word_spacing=int(data["word_spacing"]),
+        line_spacing_sigma=int(data["line_spacing_sigma"]),  # 行间距随机扰动
+        font_size_sigma=int(data["font_size_sigma"]),  # 字体大小随机扰动
+        word_spacing_sigma=int(data["word_spacing_sigma"]),  # 字间距随机扰动
+        # Keep handright's full default end_chars set so closing punctuation,
+        # such as right quotes, stays on the previous line.
+        perturb_x_sigma=int(data["perturb_x_sigma"]),  # 笔画横向偏移随机扰动
+        perturb_y_sigma=int(data["perturb_y_sigma"]),  # 笔画纵向偏移随机扰动
+        perturb_theta_sigma=float(data["perturb_theta_sigma"]),  # 笔画旋转偏移随机扰动
+        strikethrough_probability=float(
+            data["strikethrough_probability"]
+        ),  # 删除线概率
+        strikethrough_length_sigma=float(
+            data["strikethrough_length_sigma"]
+        ),  # 删除线长度随机扰动
+        strikethrough_width_sigma=float(
+            data["strikethrough_width_sigma"]
+        ),  # 删除线宽度随机扰动
+        strikethrough_angle_sigma=float(
+            data["strikethrough_angle_sigma"]
+        ),  # 删除线角度随机扰动
+        strikethrough_width=float(data["strikethrough_width"]),  # 删除线宽度
+        ink_depth_sigma=float(data["ink_depth_sigma"]),  # 墨水深度随机扰动
     )
-    parts = []
-    for child in paragraph.iterchildren():
-        if child.tag == qn("w:r"):
-            parts.append(run_text(child))
-        elif child.tag in inline_wrappers:
-            # w:sdt（内容控件）与 w:fldSimple（域）把可见文字包在更深的层里，顺着取；
-            # 删除的修订文字用的是 w:delText，不会被带进来
-            for run in child.iter(qn("w:r")):
-                parts.append(run_text(run))
-    return "".join(parts)
 
 
-def _docx_unwrapped(container, tag):
-    """按文档顺序取出 container 下的 tag 元素，内容控件包着的往下拆一层"""
-    from docx.oxml.ns import qn
-
-    for child in container:
-        if child.tag == tag:
-            yield child
-        elif child.tag == qn("w:sdt"):
-            # 内容控件不只能包正文，也能包整行（w:sdtRow）或整格（w:sdtCell）
-            sdt_content = child.find(qn("w:sdtContent"))
-            if sdt_content is not None:
-                yield from _docx_unwrapped(sdt_content, tag)
-
-
-def _docx_block_lines(container, lines):
-    """按文档顺序收集段落与表格，表格的一行输出成一行文字"""
-    from docx.oxml.ns import qn
-
-    for child in container:
-        if child.tag == qn("w:p"):
-            lines.append(_docx_paragraph_text(child))
-        elif child.tag == qn("w:sdt"):
-            # 块级内容控件会把段落、表格整个包进 w:sdtContent
-            sdt_content = child.find(qn("w:sdtContent"))
-            if sdt_content is not None:
-                _docx_block_lines(sdt_content, lines)
-        elif child.tag == qn("w:tbl"):
-            # 这里直接按 w:tc 取单元格，不用 python-docx 的 row.cells：
-            # 它会把横向合并的格子重复返回，而竖向合并的续格带着空文字也照样返回
-            for tr in _docx_unwrapped(child, qn("w:tr")):
-                cell_lines_list = []
-                for tc in _docx_unwrapped(tr, qn("w:tc")):
-                    tc_pr = tc.find(qn("w:tcPr"))
-                    v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
-                    # w:vMerge 不写 val 时默认就是 continue（竖向合并的续格），
-                    # 文字在上面那个起始格里，跳过它免得每行重复一遍
-                    if v_merge is not None and v_merge.get(qn("w:val"), "continue") == "continue":
-                        continue
-                    cell_lines = []
-                    _docx_block_lines(tc, cell_lines)
-                    # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
-                    # 再由下面按行号把各列拼起来，行不会挤成一行
-                    cell_lines = [
-                        part.strip() for line in cell_lines for part in line.split("\n")
-                    ]
-                    # 连续换行会在中间留下空行，它是列对齐的占位，不能丢；
-                    # 只有首尾的空行去掉，免得单元格开头/结尾的空段落把整行推偏
-                    while cell_lines and not cell_lines[0]:
-                        cell_lines.pop(0)
-                    while cell_lines and not cell_lines[-1]:
-                        cell_lines.pop()
-                    cell_lines_list.append(cell_lines)
-                row_height = max((len(cell) for cell in cell_lines_list), default=0)
-                for index in range(row_height):
-                    parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
-                    # 整行都是空占位时不输出，但空占位不会让后面的行往前挪
-                    if any(parts):
-                        lines.append(" ".join(part for part in parts if part))
-
-
-def read_docx(file_path):
-    from docx import Document
-
-    document = Document(file_path)
-    # 必须保留段落换行：正文里的 "---"（分页）与 ">>>"（右对齐）是按行匹配的标记，
-    # 用空格拼接会把整篇压成一行，标记永远不生效，而且不会报任何错
-    lines = []
-    _docx_block_lines(document.element.body, lines)
-    return "\n".join(lines)
+from docx_extract import (
+    _DocxLimitError,
+    _docx_needs_own_extractor,
+    read_docx,
+)
 
 
 import pypandoc
@@ -650,24 +663,36 @@ except OSError:
             print(f"Pandoc download failed: {exc}. Falling back to python-docx.")
 
 
-def _docx_has_table(file_path):
-    from docx import Document
-    from docx.oxml.ns import qn
-
-    return next(Document(file_path).element.body.iter(qn("w:tbl")), None) is not None
-
-
 def convert_docx_to_text(docx_file_path):
     # 转换文件为纯文本格式，并返回转换后的文本内容
     # 2026-10-21：pandoc 的 plain writer 会把表格画成一行行横线（"  ----------..."），
     # 这些行正好命中分页标记 _PAGE_BREAK_RE（只含 3 个以上横线的行），
     # 于是文档里有几个表格就多出几处分页，单元格之间还夹着大段对齐空格。
     # 带表格的文档改用自己的提取，逐行输出单元格文字。
-    if _pandoc_available and not _docx_has_table(docx_file_path):
-        return pypandoc.convert_file(docx_file_path, 'plain')
+    # 2026-12-18：文本框、customXml、简单域、altChunk 里的文字 pandoc 也会整块丢掉，
+    # 同样改走 read_docx；普通文档仍然用 pandoc（保留列表符号等格式）。
+    if _pandoc_available:
+        try:
+            needs_own_extractor = _docx_needs_own_extractor(docx_file_path)
+        except _DocxLimitError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # 2026-12-18：结构探测失败（损坏或非标准文档等）交回 pandoc 尝试，别直接 500
+            logger.warning("无法解析 %s 的结构，改用 pandoc: %s", docx_file_path, exc)
+            needs_own_extractor = False
+        if not needs_own_extractor:
+            try:
+                return pypandoc.convert_file(docx_file_path, 'plain')
+            except (OSError, RuntimeError) as exc:
+                # 2026-12-18：旧版 pandoc 不支持 Strict OpenXML 等格式时会抛异常，
+                # 退回自有提取器保底读出文字（可能损失列表符号等格式）
+                logger.warning(
+                    "pandoc 转换 %s 失败，改用自有提取器: %s", docx_file_path, exc
+                )
+                return read_docx(docx_file_path)
     if not _pandoc_available:
         logger.warning(
-            "pandoc 不可用，改用 python-docx 提取 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
+            "pandoc 不可用，改用自有提取器 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
             docx_file_path,
         )
     return read_docx(docx_file_path)
@@ -854,8 +879,12 @@ def _wrap_text(text, template):
     return "\n".join(output)
 
 
-def handwrite_with_page_breaks(text, template):
-    """Render text while honoring manual page-break and alignment markers."""
+def split_text_pages(text, template):
+    """按手动分页标记把文本切成逐页的文本；每页已完成右对齐与英文断行。
+
+    2026-11-30 issue #115：自动计算页面高度前要先拿到逐页文本，再交给 handright
+    排版数行数，所以从 handwrite_with_page_breaks 里拆出来。
+    """
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
 
     # 2026-10-25：先按原始文本切分页，再对每个分块断行。如果先断行，段落末尾
@@ -863,7 +892,7 @@ def handwrite_with_page_breaks(text, template):
     # 2026-10-31：分页在未对齐的原文上切，右对齐与断行改由 _wrap_text 逐行处理，
     # 避免右对齐行被二次断行。
     if not _PAGE_BREAK_RE.search(normalized):
-        return handwrite(_wrap_text(normalized, template), template)
+        return [_wrap_text(normalized, template)]
 
     raw_chunks = _PAGE_BREAK_RE.split(normalized)
     chunks = []
@@ -878,11 +907,45 @@ def handwrite_with_page_breaks(text, template):
         if chunk.strip():
             chunks.append(_wrap_text(chunk, template))
     logger.info("manual page break detected: %s chunk(s)", len(chunks))
+    return chunks
 
+
+def measure_text_line_counts(chunks, template, seeds):
+    """数出每页排版实际需要多少行。
+
+    2026-11-30 issue #115：把页面高度设成刚好一行时，handright 每画一行就换页，
+    数页数就是行数。mapper 直接返回页面、不渲染笔画，所以这一步只做排版，很便宜。
+    调用方必须把同一组 seeds 传给正式渲染 —— 排版受随机扰动影响，两次排版用不同
+    随机序列时行数可能差一行，最后一行会溢出到下一页。
+    依赖 handrightbeta >= 8.7.1：涂改挑“错字”也走 seed 后的 rand，同一 seed
+    下两次排版连错字都一致（8.7.0 用的是全局 random，曾需要调用方自行重置）。
+    """
+    counts = []
+    for chunk, seed in zip(chunks, seeds):
+        pages = handwrite(
+            chunk,
+            template,
+            seed=seed,
+            mapper=lambda renderer, pages: pages,
+        )
+        counts.append(sum(1 for _ in pages))
+    return counts
+
+
+def handwrite_with_page_breaks(text, template, seeds=None):
+    """Render text while honoring manual page-break and alignment markers."""
+    chunks = split_text_pages(text, template)
     if not chunks:
         return handwrite("", template)
+    if seeds is None and len(chunks) == 1:
+        # 没有分页符时保持原来的返回类型（handwrite 的惰性迭代器）
+        return handwrite(chunks[0], template)
+    if seeds is None:
+        return itertools.chain.from_iterable(
+            handwrite(chunk, template) for chunk in chunks
+        )
     return itertools.chain.from_iterable(
-        handwrite(chunk, template) for chunk in chunks
+        handwrite(chunk, template, seed=seed) for chunk, seed in zip(chunks, seeds)
     )
 
 
@@ -1036,10 +1099,13 @@ async def generate_handwriting_impl(
             },
             status_code=500,
         )
-    # 如果存在height和width，就创建一个新的背景图     todo
-    # height=int(data["height"]),
-    # width=int(data["width"]),
-
+    # 2026-11-30 issue #115：空文本以前会在各条路径下渲染出 0 页，任务却是
+    # completed、返回 200 + 空 ZIP；自动裁切上线后更容易撞到。统一改成明确的 400。
+    if not data["text"].strip():
+        return JSONResponse(
+            {"status": "fail", "message": "Text is required"},
+            status_code=400,
+        )
     # 透明背景导出：只保留笔画，不要纸张和背景图。PDF 没有 alpha 通道，
     # 这条路径忽略该开关，仍然按原来的白纸输出。
     transparent_background = (
@@ -1047,65 +1113,13 @@ async def generate_handwriting_impl(
         and data["pdf_save"] != "true"
     )
 
-    # 如果用户提供了宽度和高度，创建一个新的笔记本背景图像
-    if "width" in data and "height" in data:
-        report_progress("prepare_background", "正在创建背景图", 20)
-        line_spacing = int(data.get("line_spacing", 30))
-        top_margin = int(data.get("top_margin", 0))
-        bottom_margin = int(data.get("bottom_margin", 0))
-        left_margin = int(data.get("left_margin", 0))
-        right_margin = int(data.get("right_margin", 0))
-        width = int(data["width"])
-        height = int(data["height"])
-        font_size = int(data.get("font_size", 0))
-        isUnderlined = data.get("isUnderlined", False)
-        background_image_obj = create_notebook_image(
-            width,
-            height,
-            line_spacing,
-            top_margin,
-            bottom_margin,
-            left_margin,
-            right_margin,
-            font_size,
-            isUnderlined,
-            transparent=transparent_background,
-        )
-
-    else:
-        # 否则使用用户上传的背景图像
-        report_progress("prepare_background", "正在读取背景图", 20)
-        if background_image is None:
-            return JSONResponse(
-                {
-                    "status": "fail",
-                    "message": "Missing required field: background_image",
-                },
-                status_code=400,
-            )
-        if isinstance(background_image, (bytes, bytearray)):
-            image_data = io.BytesIO(background_image)
-        else:
-            image_data = io.BytesIO(await background_image.read())
-
-        # 使用 PIL 打开图像
-        try:
-            background_image_obj = Image.open(image_data)
-
-            if transparent_background:
-                # 透明导出不关心背景图的内容，只沿用它的尺寸
-                background_image_obj = Image.new(
-                    "RGBA", background_image_obj.size, (0, 0, 0, 0)
-                )
-            # 如果图像包含 Alpha 通道（模式为 'RGBA' 或 'LA'），则去除 Alpha 通道
-            elif background_image_obj.mode in ("RGBA", "LA"):
-                # 将图像转换为 'RGB' 模式
-                background_image_obj = background_image_obj.convert("RGB")
-
-        except IOError:
-            return JSONResponse(
-                {"status": "error", "message": "Invalid image format"}, status_code=400
-            )
+    # 2026-11-30 issue #115：宽高与背景图的组合分三种情况，背景图放在字体之后处理，
+    # 因为自动高度要先用字体排版量行数。
+    #   1. 宽高都给了        → 按给定尺寸新建笔记本背景（显式尺寸优先，忽略背景图）
+    #   2. 只缺一部分尺寸    → 缺的宽度用默认页宽，缺的高度按文字内容算
+    #   3. 有背景图          → 沿用背景图的尺寸
+    width = parse_page_dimension(data.get("width"))
+    height = parse_page_dimension(data.get("height"))
 
     text_to_generate = data["text"]
 
@@ -1161,14 +1175,14 @@ async def generate_handwriting_impl(
     logger.info(f"text_to_generate: {text_to_generate}")
     # 从表单中获取字体文件并处理 7.4
     if font_file is not None:
-        report_progress("prepare_font", "正在加载字体文件", 30)
+        report_progress("prepare_font", "正在加载字体文件", 20)
         if isinstance(font_file, (bytes, bytearray)):
             font_bytes = font_file
         else:
             font_bytes = await font_file.read()
         font = ImageFont.truetype(io.BytesIO(font_bytes), size=int(data["font_size"]))
     else:
-        report_progress("prepare_font", "正在读取系统字体", 30)
+        report_progress("prepare_font", "正在读取系统字体", 20)
         font_option = data["font_option"]
         logger.info(f"font_option: {font_option}")
         logger.info(f"font_file_names: {font_file_names}")
@@ -1192,42 +1206,111 @@ async def generate_handwriting_impl(
                 status_code=400,
             )
 
-    template = Template(
-        background=background_image_obj,
-        font=font,
-        # 透明画布是 RGBA，handright 按通道数推出的默认 fill 是 (0, 0, 0, 0)，
-        # 笔画会完全透明，这里显式给不透明的黑色
-        fill=(0, 0, 0, 255) if transparent_background else None,
-        line_spacing=int(data["line_spacing"]),  # + int(data["font_size"])
-        # fill=ast.literal_eval(data["fill"])[:3],  # Ignore the alpha value
-        # fill=(0),#如果feel是只有一个颜色的话那么在改变墨水的时候会导致R变化而GB不变化,颜色会变红 9.17
-        left_margin=int(data["left_margin"]),
-        top_margin=int(data["top_margin"]),
-        right_margin=int(data["right_margin"]) - int(data["word_spacing"]) * 2,
-        bottom_margin=int(data["bottom_margin"]),
-        word_spacing=int(data["word_spacing"]),
-        line_spacing_sigma=int(data["line_spacing_sigma"]),  # 行间距随机扰动
-        font_size_sigma=int(data["font_size_sigma"]),  # 字体大小随机扰动
-        word_spacing_sigma=int(data["word_spacing_sigma"]),  # 字间距随机扰动
-        # Keep handright's full default end_chars set so closing punctuation,
-        # such as right quotes, stays on the previous line.
-        perturb_x_sigma=int(data["perturb_x_sigma"]),  # 笔画横向偏移随机扰动
-        perturb_y_sigma=int(data["perturb_y_sigma"]),  # 笔画纵向偏移随机扰动
-        perturb_theta_sigma=float(data["perturb_theta_sigma"]),  # 笔画旋转偏移随机扰动
-        strikethrough_probability=float(
-            data["strikethrough_probability"]
-        ),  # 删除线概率
-        strikethrough_length_sigma=float(
-            data["strikethrough_length_sigma"]
-        ),  # 删除线长度随机扰动
-        strikethrough_width_sigma=float(
-            data["strikethrough_width_sigma"]
-        ),  # 删除线宽度随机扰动
-        strikethrough_angle_sigma=float(
-            data["strikethrough_angle_sigma"]
-        ),  # 删除线角度随机扰动
-        strikethrough_width=float(data["strikethrough_width"]),  # 删除线宽度
-        ink_depth_sigma=float(data["ink_depth_sigma"]),  # 墨水深度随机扰动
+    line_spacing = int(data.get("line_spacing", 30))
+    top_margin = int(data.get("top_margin", 0))
+    bottom_margin = int(data.get("bottom_margin", 0))
+    left_margin = int(data.get("left_margin", 0))
+    right_margin = int(data.get("right_margin", 0))
+    font_size = int(data.get("font_size", 0))
+    isUnderlined = data.get("isUnderlined", False)
+
+    # 自动高度时逐页排版用的随机种子；None 表示沿用原来的“不给种子”行为
+    render_seeds = None
+
+    if width is not None and height is not None:
+        # 显式宽高优先（原有行为）
+        report_progress("prepare_background", "正在创建背景图", 30)
+        background_image_obj = create_notebook_image(
+            width,
+            height,
+            line_spacing,
+            top_margin,
+            bottom_margin,
+            left_margin,
+            right_margin,
+            font_size,
+            isUnderlined,
+            transparent=transparent_background,
+        )
+    elif background_image is not None:
+        # 否则使用用户上传的背景图像
+        report_progress("prepare_background", "正在读取背景图", 30)
+        if isinstance(background_image, (bytes, bytearray)):
+            image_data = io.BytesIO(background_image)
+        else:
+            image_data = io.BytesIO(await background_image.read())
+
+        # 使用 PIL 打开图像
+        try:
+            background_image_obj = Image.open(image_data)
+
+            if transparent_background:
+                # 透明导出不关心背景图的内容，只沿用它的尺寸
+                background_image_obj = Image.new(
+                    "RGBA", background_image_obj.size, (0, 0, 0, 0)
+                )
+            # 如果图像包含 Alpha 通道（模式为 'RGBA' 或 'LA'），则去除 Alpha 通道
+            elif background_image_obj.mode in ("RGBA", "LA"):
+                # 将图像转换为 'RGB' 模式
+                background_image_obj = background_image_obj.convert("RGB")
+
+        except IOError:
+            return JSONResponse(
+                {"status": "error", "message": "Invalid image format"}, status_code=400
+            )
+    else:
+        # 2026-11-30 issue #115：既没有完整尺寸也没有背景图 —— 按文字内容裁切页面。
+        # 宽度用默认页宽，高度按“行数 × 行距 + 上下边距”算；行数交给 handright
+        # 自己的排版数出来（measure_text_line_counts），和正式渲染用同一组随机种子。
+        width = AUTO_PAGE_DEFAULT_WIDTH if width is None else width
+        line_height = top_margin + line_spacing + bottom_margin
+        if height is None:
+            report_progress("prepare_background", "正在按文字内容计算页面高度", 30)
+            measure_template = create_handwriting_template(
+                create_notebook_image(
+                    width,
+                    line_height,
+                    line_spacing,
+                    top_margin,
+                    bottom_margin,
+                    left_margin,
+                    right_margin,
+                    font_size,
+                    False,
+                ),
+                font,
+                data,
+                transparent_background=False,
+            )
+            chunks = split_text_pages(text_to_generate, measure_template)
+            render_seeds = [uuid4().hex for _ in chunks]
+            line_counts = measure_text_line_counts(
+                chunks, measure_template, render_seeds
+            )
+            # 空文本按一行算，免得高度低于 handright 的下限
+            content_lines = max(line_counts, default=0) or 1
+            height = content_lines * line_spacing + top_margin + bottom_margin
+            # 长文本退回整页排版，由 handright 分页；高度至少能放下第一行
+            height = max(min(height, AUTO_PAGE_MAX_HEIGHT), line_height)
+        else:
+            report_progress("prepare_background", "正在创建背景图", 30)
+        background_image_obj = create_notebook_image(
+            width,
+            height,
+            line_spacing,
+            top_margin,
+            bottom_margin,
+            left_margin,
+            right_margin,
+            font_size,
+            isUnderlined,
+            transparent=transparent_background,
+            # 自动高度正好填满页面，最后一行横线落在 height - bottom_margin 上
+            include_last_rule=True,
+        )
+
+    template = create_handwriting_template(
+        background_image_obj, font, data, transparent_background
     )
 
     # 创建一个BytesIO对象，用于保存.zip文件的内容
@@ -1236,7 +1319,9 @@ async def generate_handwriting_impl(
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，只做文本排版（毫秒级），
         # 真正的 CPU 密集渲染在下方 for 循环消费 images 时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, seeds=render_seeds
+        )
         logger.info("handwrite initial images generated successfully")
         # 创建项目内的临时目录，避免使用系统临时目录
         project_temp_base = "./temp"
@@ -1353,7 +1438,9 @@ async def generate_handwriting_impl(
         temp_pdf_file_path = None  # 初始化变量
         report_progress("rendering", "正在生成手写图像", 45)
         # handwrite() 返回惰性 map 对象，CPU 密集渲染在 generate_pdf 内部消费时才触发
-        images = handwrite_with_page_breaks(text_to_generate, template)
+        images = handwrite_with_page_breaks(
+            text_to_generate, template, seeds=render_seeds
+        )
         try:
             report_progress("packaging", "正在导出PDF文件", 92)
             # generate_pdf 会消费惰性 images，渲染在此函数内完成
@@ -1678,29 +1765,28 @@ async def textfileprocess(request: Request, file: UploadFile = File(...)):
         or file.filename.endswith(".txt")
         or file.filename.endswith(".rtf")
     ):
-        filename = secure_filename(file.filename)
-        filepath = os.path.join(".", "textfileprocess", filename)  # 临时目录
+        # 2026-12-18：临时路径只保留 UUID 与扩展名，避免长文件名使路径超过文件系统组件上限
+        extension = os.path.splitext(file.filename)[1].lower()
+        filepath = os.path.join(".", "textfileprocess", f"{uuid4().hex}{extension}")
         content = await file.read()
         with open(filepath, "wb") as f:
             f.write(content)
-        text = "读取失败"  # Default value for text
         try:
-            if file.filename.endswith(".docx"):
-                text = convert_docx_to_text(filepath)
-            elif file.filename.endswith(".pdf"):
-                text = read_pdf(filepath)
-            elif file.filename.endswith(".txt") or file.filename.endswith(".rtf"):
-                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                    text = f.read()
-            elif file.filename.endswith(".doc"):
-                text = "doc文件暂不支持"
+            text = await asyncio.to_thread(
+                extract_uploaded_text, filepath, file.filename
+            )
+        except _DocxLimitError as e:
+            # 2026-12-18：展开体积或嵌套深度超限属于上传内容问题，返回受控 4xx 而不是 500
+            remove_upload_temp_file(filepath)
+            return JSONResponse({"error": str(e)}, status_code=e.status_code)
         except Exception as e:
+            remove_upload_temp_file(filepath)
             return JSONResponse(
                 {"error": f"Error reading file: {str(e)}"}, status_code=500
             )
 
         # 删除临时文件
-        safe_remove_file(filepath)
+        remove_upload_temp_file(filepath)
 
         return JSONResponse({"text": text})
 

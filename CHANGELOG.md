@@ -1,3 +1,24 @@
+## [1.38.1](https://github.com/14790897/handwriting-web/compare/v1.38.0...v1.38.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* extract Word table text from text boxes and hidden containers ([#119](https://github.com/14790897/handwriting-web/issues/119)) ([fdb31c0](https://github.com/14790897/handwriting-web/commit/fdb31c0741a397437c0e874c413c3d74dd4213e5))
+
+# [1.38.0](https://github.com/14790897/handwriting-web/compare/v1.37.0...v1.38.0) (2026-11-30)
+
+
+### Features
+
+* 无背景图且未填宽高时按文字内容自动裁切页面 ([#117](https://github.com/14790897/handwriting-web/issues/117)) ([179ea0b](https://github.com/14790897/handwriting-web/commit/179ea0bcbc11d557f487cc30f135f8ea6f975ea0)), closes [#115](https://github.com/14790897/handwriting-web/issues/115)
+
+# [1.37.0](https://github.com/14790897/handwriting-web/compare/v1.36.0...v1.37.0) (2026-11-29)
+
+
+### Features
+
+* **webmcp:** expose handwriting generation to AI agents ([#114](https://github.com/14790897/handwriting-web/issues/114)) ([3b3cb07](https://github.com/14790897/handwriting-web/commit/3b3cb071505e12183a763543322bbf3e30898e40))
+
 # [1.36.0](https://github.com/14790897/handwriting-web/compare/v1.35.0...v1.36.0) (2026-11-04)
 
 

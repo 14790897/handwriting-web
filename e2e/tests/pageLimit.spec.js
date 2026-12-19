@@ -25,6 +25,79 @@ test.describe("生产站页数上限", () => {
     expect(exceedsPageLimit(MAX_PAGES + 1)).toBe(true);
   });
 
+  test("零边距是合法值，不能被缺省值 50 覆盖", async () => {
+    const { estimatePageCount, pageCapacity } = await loadPageLimit();
+    const page = {
+      width: 100,
+      height: 300,
+      fontSize: 40,
+      lineSpacing: 60,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+    };
+
+    // 边距为 0 时可用宽度是完整的 100px；旧实现按 50 处理会得到 0 字/行 -> Infinity
+    expect(pageCapacity(page).charsPerLine).toBe(3);
+    expect(estimatePageCount("字", page)).toBe(1);
+  });
+
+  test("显式换行按实际行数估算，而不是当成单个字符", async () => {
+    const { estimatePageCount } = await loadPageLimit();
+    const page = {
+      width: 1000,
+      height: 3400,
+      fontSize: 124,
+      lineSpacing: 200,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+    };
+
+    // 每行 10 字、每页 17 行；180 个硬换行约 11 页，旧实现只算出 1 页
+    expect(estimatePageCount(("A\n").repeat(180), page)).toBe(11);
+  });
+
+  test("按实际行数截断后不会突破页数上限", async () => {
+    const { MAX_PAGES, estimatePageCount, truncateTextToPages } = await loadPageLimit();
+    const page = {
+      width: 1000,
+      height: 3400,
+      fontSize: 124,
+      lineSpacing: 200,
+      marginTop: 0,
+      marginBottom: 0,
+      marginLeft: 0,
+      marginRight: 0,
+    };
+    const text = ("A\n").repeat(180);
+    const truncated = truncateTextToPages(text, MAX_PAGES, page);
+
+    expect(truncated.length).toBeLessThan(text.length);
+    expect(estimatePageCount(truncated, page)).toBeLessThanOrEqual(MAX_PAGES);
+  });
+
+  test("高度留空时按后端的最小页高估算，边距再大也不会误报放不下", async () => {
+    const { estimatePageCount, pageCapacity } = await loadPageLimit();
+    const page = {
+      width: null,
+      height: null,
+      fontSize: 20,
+      lineSpacing: 200,
+      marginTop: 2000,
+      marginBottom: 2000,
+      marginLeft: 50,
+      marginRight: 50,
+    };
+
+    // 后端自动高度下限 = 上边距 + 行距 + 下边距 = 4200；
+    // 若仍按 3507 估算，可用高度是负数，一行文字也会被误判成 Infinity 页
+    expect(pageCapacity(page).linesPerPage).toBe(1);
+    expect(estimatePageCount("A", page)).toBe(1);
+  });
+
   test("弹窗文案提到的页数和实际截断用的是同一个上限", async () => {
     const { MAX_PAGES, buildPageLimitDialog } = await loadPageLimit();
     const dialog = buildPageLimitDialog(30);
