@@ -1,3 +1,10 @@
+## [1.38.2](https://github.com/14790897/handwriting-web/compare/v1.38.1...v1.38.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* support OpenCV 5 and run CI on Python 3.12 ([#120](https://github.com/14790897/handwriting-web/issues/120)) ([b4e57fa](https://github.com/14790897/handwriting-web/commit/b4e57faad938b04d6b0675db45f2da08f5186a76))
+
 ## [1.38.1](https://github.com/14790897/handwriting-web/compare/v1.38.0...v1.38.1) (2026-12-19)
 
 
