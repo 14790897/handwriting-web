@@ -41,6 +41,12 @@ def get_avg_distance(distances):
     avg_distance = np.mean(selected_distances)
     return avg_distance
 
+
+def _normalize_hough_lines(lines):
+    # 2026-12-19：OpenCV 4 返回 (N, 1, 4)，OpenCV 5 返回 (N, 4)，统一成每行 x1, y1, x2, y2
+    return np.asarray(lines).reshape(-1, 4)
+
+
 def identify_distance(filename):
     # 读取图像
     image = cv2.imread(filename)
@@ -75,15 +81,17 @@ def identify_distance(filename):
     if lines is None:
         raise ImageIdentificationError("未识别到横线，请手动填写边距")
 
-    lines = sorted(lines, key=lambda x: x[0][1])
+    lines = _normalize_hough_lines(lines)
+    if len(lines) == 0:
+        raise ImageIdentificationError("未识别到横线，请手动填写边距")
+    lines = sorted(lines, key=lambda line: line[1])
 
     # 选择线，计算旋转角度并存储
     angles = []
-    for line in lines:
-        for x1, y1, x2, y2 in line:
-            print('x1:', x1, 'y1:', y1, 'x2:', x2, 'y2:', y2)
-            angle = np.arctan2(y2 - y1, x2 - x1) * 180. / np.pi
-            angles.append(angle)
+    for x1, y1, x2, y2 in lines:
+        print('x1:', x1, 'y1:', y1, 'x2:', x2, 'y2:', y2)
+        angle = np.arctan2(y2 - y1, x2 - x1) * 180. / np.pi
+        angles.append(angle)
 
     # 计算平均角度
     avg_angle = np.mean(angles)
@@ -117,28 +125,30 @@ def identify_distance(filename):
     if lines_rotated is None:
         raise ImageIdentificationError("未识别到横线，请手动填写边距")
 
+    lines_rotated = _normalize_hough_lines(lines_rotated)
+    if len(lines_rotated) == 0:
+        raise ImageIdentificationError("未识别到横线，请手动填写边距")
     # 对直线的y坐标进行排序
-    lines_rotated = sorted(lines_rotated, key=lambda x: x[0][1])
+    lines_rotated = sorted(lines_rotated, key=lambda line: line[1])
 
 
     # 初始化空列表来存储每行的空白长度
     l_whitespaces = []
     r_whitespaces = []
 
-    for line in lines_rotated:
-        for x1, y1, x2, y2 in line:
-            # 提取每行像素
-            row = binary_rotated[y1]
-            # 找到左边第一个非空白像素，第一个零是为了去掉外面的元组
-            left = np.where(row == 255)[0][0] if np.where(row == 255)[0].size != 0 else 0
-            # 找到右边第一个非空白像素
-            right = np.where(row == 255)[0][-1] if np.where(row == 255)[0].size != 0 else len(row)
-            # 计算空白长度
-            if x1 != 0 and x2 != len(row):
-                whitespace_left = x1 #x1 - left
-                whitespace_right = len(row) - x2 #right - x2
-                l_whitespaces.append(whitespace_left)
-                r_whitespaces.append(whitespace_right)
+    for x1, y1, x2, y2 in lines_rotated:
+        # 提取每行像素
+        row = binary_rotated[y1]
+        # 找到左边第一个非空白像素，第一个零是为了去掉外面的元组
+        left = np.where(row == 255)[0][0] if np.where(row == 255)[0].size != 0 else 0
+        # 找到右边第一个非空白像素
+        right = np.where(row == 255)[0][-1] if np.where(row == 255)[0].size != 0 else len(row)
+        # 计算空白长度
+        if x1 != 0 and x2 != len(row):
+            whitespace_left = x1 #x1 - left
+            whitespace_right = len(row) - x2 #right - x2
+            l_whitespaces.append(whitespace_left)
+            r_whitespaces.append(whitespace_right)
             # print('左空白：', whitespace_left,'右空白：',whitespace_right)
 
     avg_l_whitespace = get_avg_distance(l_whitespaces)
@@ -175,7 +185,7 @@ def identify_distance(filename):
     distances = []
 
     for i in range(1, len(lines_rotated)):
-        distance=lines_rotated[i][0][1] - lines_rotated[i-1][0][1]
+        distance=lines_rotated[i][1] - lines_rotated[i-1][1]
         if distance > 5:
             distances.append(distance)
             # print('行间距：', distance)
