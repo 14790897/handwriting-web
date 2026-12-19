@@ -68,6 +68,11 @@ const messages = {
       text: "Text",
       enterText: "Please enter the text to be converted",
       orUploadDocument: "or upload a document file",
+      textUploadTooLarge:
+        "Upload failed: the document content is too large or too complex. Please simplify its tables or images and try again.",
+      textUploadTooDeep:
+        "Upload failed: the document is nested too deeply. Please reduce nested tables or text boxes and try again.",
+      textUploadFailed: "Upload failed. Please check the file and try again.",
       preview: "Preview",
       loadSettings: "Load Settings",
       saveSettings: "Save Settings",
@@ -189,6 +194,9 @@ const messages = {
       text: "文字",
       enterText: "请输入要转换的文字",
       orUploadDocument: "或者上传一个文档文件",
+      textUploadTooLarge: "上传失败：文档内容过大或结构过于复杂，请精简表格、图片或嵌套内容后重试。",
+      textUploadTooDeep: "上传失败：文档嵌套层级过深，请减少表格或文本框嵌套后重试。",
+      textUploadFailed: "上传失败，请检查文件后重试。",
       preview: "预览",
       loadSettings: "载入设置",
       saveSettings: "保存设置",

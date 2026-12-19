@@ -1268,14 +1268,21 @@ export default {
       this.letterFormatBackup = null;
     },
     // 文本文件上传是异步的；上传途中切换布局会重建 TextInput，旧实例的 emit 会被 Vue 丢弃，
-    // 所以由 TextInput 广播事件，这里再把结果喂给当前活着的输入框（见 TextInput.uploadFile）
+    // 所以由 TextInput 广播事件，这里再把新正文和新文件名一起喂给当前活着的输入框（见 TextInput.uploadFile）
     onTextLoaded(event) {
-      const loadedText = event.detail;
+      const detail = event.detail;
+      const loadedText = detail && typeof detail === 'object' ? detail.text : detail;
       if (typeof loadedText !== 'string') return;
       this.text = loadedText;
+      this.clearLetterFormatBackup();
       const input = this.$refs.textInputComp;
-      if (input && typeof input.replaceText === 'function' && input.text !== loadedText) {
-        input.replaceText(loadedText);
+      if (input) {
+        if (detail && typeof detail === 'object' && typeof detail.fileName === 'string') {
+          input.selectedTextFileName = detail.fileName;
+        }
+        if (typeof input.replaceText === 'function' && input.text !== loadedText) {
+          input.replaceText(loadedText);
+        }
       }
     },
     clearSelectedPreset() {

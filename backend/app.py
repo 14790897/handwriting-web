@@ -178,6 +178,39 @@ def safe_remove_file(file_path, max_retries=3):
     return result
 
 
+def remove_upload_temp_file(file_path):
+    """2026-12-18：删除上传临时文件；失败时标记为延迟清理，避免定时清理误删进行中的上传。"""
+    if safe_remove_file(file_path):
+        return True
+    try:
+        # 2026-12-18：请求已完成但文件暂时删不掉时先清空内容，避免延迟删除积压占用磁盘
+        if os.path.isfile(file_path):
+            with open(file_path, "wb"):
+                pass
+    except OSError as exc:
+        logger.warning(f"清空延迟清理的上传临时文件失败: {file_path}: {exc}")
+    try:
+        schedule_clean.defer_upload_cleanup(file_path)
+    except OSError as exc:
+        logger.warning(f"标记上传临时文件延迟清理失败: {file_path}: {exc}")
+    logger.warning(f"上传临时文件暂未删除，将由定时清理处理: {file_path}")
+    return False
+
+
+def extract_uploaded_text(file_path, original_filename):
+    """2026-12-18：从上传临时文件提取正文；由接口放到工作者线程执行避免阻塞事件循环。"""
+    if original_filename.endswith(".docx"):
+        return convert_docx_to_text(file_path)
+    if original_filename.endswith(".pdf"):
+        return read_pdf(file_path)
+    if original_filename.endswith(".txt") or original_filename.endswith(".rtf"):
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    if original_filename.endswith(".doc"):
+        return "doc文件暂不支持"
+    return "读取失败"
+
+
 def safe_save_and_close_image(image, image_path):
     """安全保存并关闭图片，确保文件句柄被释放"""
     try:
@@ -598,110 +631,11 @@ def create_handwriting_template(background, font, data, transparent_background):
     )
 
 
-def _docx_paragraph_text(paragraph):
-    """取 w:p 元素的文字，顺带收进超链接与修订插入里的 run。
-
-    2026-10-21：python-docx 0.8.11 的 paragraph.text 只认段落的直属 w:r，
-    w:hyperlink / w:ins 里的文字会被整段丢掉（一份带链接的文档会少字且不报错），
-    这里按文档顺序把它们的文字一并取出。
-    """
-    from docx.oxml.ns import qn
-
-    def run_text(run):
-        parts = []
-        for node in run:
-            if node.tag == qn("w:t"):
-                parts.append(node.text or "")
-            elif node.tag == qn("w:tab"):
-                parts.append(" ")
-            elif node.tag in (qn("w:br"), qn("w:cr")):
-                parts.append("\n")
-        return "".join(parts)
-
-    inline_wrappers = tuple(
-        qn(tag) for tag in ("w:hyperlink", "w:ins", "w:smartTag", "w:sdt", "w:fldSimple")
-    )
-    parts = []
-    for child in paragraph.iterchildren():
-        if child.tag == qn("w:r"):
-            parts.append(run_text(child))
-        elif child.tag in inline_wrappers:
-            # w:sdt（内容控件）与 w:fldSimple（域）把可见文字包在更深的层里，顺着取；
-            # 删除的修订文字用的是 w:delText，不会被带进来
-            for run in child.iter(qn("w:r")):
-                parts.append(run_text(run))
-    return "".join(parts)
-
-
-def _docx_unwrapped(container, tag):
-    """按文档顺序取出 container 下的 tag 元素，内容控件包着的往下拆一层"""
-    from docx.oxml.ns import qn
-
-    for child in container:
-        if child.tag == tag:
-            yield child
-        elif child.tag == qn("w:sdt"):
-            # 内容控件不只能包正文，也能包整行（w:sdtRow）或整格（w:sdtCell）
-            sdt_content = child.find(qn("w:sdtContent"))
-            if sdt_content is not None:
-                yield from _docx_unwrapped(sdt_content, tag)
-
-
-def _docx_block_lines(container, lines):
-    """按文档顺序收集段落与表格，表格的一行输出成一行文字"""
-    from docx.oxml.ns import qn
-
-    for child in container:
-        if child.tag == qn("w:p"):
-            lines.append(_docx_paragraph_text(child))
-        elif child.tag == qn("w:sdt"):
-            # 块级内容控件会把段落、表格整个包进 w:sdtContent
-            sdt_content = child.find(qn("w:sdtContent"))
-            if sdt_content is not None:
-                _docx_block_lines(sdt_content, lines)
-        elif child.tag == qn("w:tbl"):
-            # 这里直接按 w:tc 取单元格，不用 python-docx 的 row.cells：
-            # 它会把横向合并的格子重复返回，而竖向合并的续格带着空文字也照样返回
-            for tr in _docx_unwrapped(child, qn("w:tr")):
-                cell_lines_list = []
-                for tc in _docx_unwrapped(tr, qn("w:tc")):
-                    tc_pr = tc.find(qn("w:tcPr"))
-                    v_merge = tc_pr.find(qn("w:vMerge")) if tc_pr is not None else None
-                    # w:vMerge 不写 val 时默认就是 continue（竖向合并的续格），
-                    # 文字在上面那个起始格里，跳过它免得每行重复一遍
-                    if v_merge is not None and v_merge.get(qn("w:val"), "continue") == "continue":
-                        continue
-                    cell_lines = []
-                    _docx_block_lines(tc, cell_lines)
-                    # 单元格里可能有多个段落、段内换行或嵌套表格的几行：逐行保留，
-                    # 再由下面按行号把各列拼起来，行不会挤成一行
-                    cell_lines = [
-                        part.strip() for line in cell_lines for part in line.split("\n")
-                    ]
-                    # 连续换行会在中间留下空行，它是列对齐的占位，不能丢；
-                    # 只有首尾的空行去掉，免得单元格开头/结尾的空段落把整行推偏
-                    while cell_lines and not cell_lines[0]:
-                        cell_lines.pop(0)
-                    while cell_lines and not cell_lines[-1]:
-                        cell_lines.pop()
-                    cell_lines_list.append(cell_lines)
-                row_height = max((len(cell) for cell in cell_lines_list), default=0)
-                for index in range(row_height):
-                    parts = [cell[index] for cell in cell_lines_list if index < len(cell)]
-                    # 整行都是空占位时不输出，但空占位不会让后面的行往前挪
-                    if any(parts):
-                        lines.append(" ".join(part for part in parts if part))
-
-
-def read_docx(file_path):
-    from docx import Document
-
-    document = Document(file_path)
-    # 必须保留段落换行：正文里的 "---"（分页）与 ">>>"（右对齐）是按行匹配的标记，
-    # 用空格拼接会把整篇压成一行，标记永远不生效，而且不会报任何错
-    lines = []
-    _docx_block_lines(document.element.body, lines)
-    return "\n".join(lines)
+from docx_extract import (
+    _DocxLimitError,
+    _docx_needs_own_extractor,
+    read_docx,
+)
 
 
 import pypandoc
@@ -729,24 +663,36 @@ except OSError:
             print(f"Pandoc download failed: {exc}. Falling back to python-docx.")
 
 
-def _docx_has_table(file_path):
-    from docx import Document
-    from docx.oxml.ns import qn
-
-    return next(Document(file_path).element.body.iter(qn("w:tbl")), None) is not None
-
-
 def convert_docx_to_text(docx_file_path):
     # 转换文件为纯文本格式，并返回转换后的文本内容
     # 2026-10-21：pandoc 的 plain writer 会把表格画成一行行横线（"  ----------..."），
     # 这些行正好命中分页标记 _PAGE_BREAK_RE（只含 3 个以上横线的行），
     # 于是文档里有几个表格就多出几处分页，单元格之间还夹着大段对齐空格。
     # 带表格的文档改用自己的提取，逐行输出单元格文字。
-    if _pandoc_available and not _docx_has_table(docx_file_path):
-        return pypandoc.convert_file(docx_file_path, 'plain')
+    # 2026-12-18：文本框、customXml、简单域、altChunk 里的文字 pandoc 也会整块丢掉，
+    # 同样改走 read_docx；普通文档仍然用 pandoc（保留列表符号等格式）。
+    if _pandoc_available:
+        try:
+            needs_own_extractor = _docx_needs_own_extractor(docx_file_path)
+        except _DocxLimitError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # 2026-12-18：结构探测失败（损坏或非标准文档等）交回 pandoc 尝试，别直接 500
+            logger.warning("无法解析 %s 的结构，改用 pandoc: %s", docx_file_path, exc)
+            needs_own_extractor = False
+        if not needs_own_extractor:
+            try:
+                return pypandoc.convert_file(docx_file_path, 'plain')
+            except (OSError, RuntimeError) as exc:
+                # 2026-12-18：旧版 pandoc 不支持 Strict OpenXML 等格式时会抛异常，
+                # 退回自有提取器保底读出文字（可能损失列表符号等格式）
+                logger.warning(
+                    "pandoc 转换 %s 失败，改用自有提取器: %s", docx_file_path, exc
+                )
+                return read_docx(docx_file_path)
     if not _pandoc_available:
         logger.warning(
-            "pandoc 不可用，改用 python-docx 提取 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
+            "pandoc 不可用，改用自有提取器 %s（保留段落换行与表格文字，列表符号等格式会丢失）",
             docx_file_path,
         )
     return read_docx(docx_file_path)
@@ -1819,29 +1765,28 @@ async def textfileprocess(request: Request, file: UploadFile = File(...)):
         or file.filename.endswith(".txt")
         or file.filename.endswith(".rtf")
     ):
-        filename = secure_filename(file.filename)
-        filepath = os.path.join(".", "textfileprocess", filename)  # 临时目录
+        # 2026-12-18：临时路径只保留 UUID 与扩展名，避免长文件名使路径超过文件系统组件上限
+        extension = os.path.splitext(file.filename)[1].lower()
+        filepath = os.path.join(".", "textfileprocess", f"{uuid4().hex}{extension}")
         content = await file.read()
         with open(filepath, "wb") as f:
             f.write(content)
-        text = "读取失败"  # Default value for text
         try:
-            if file.filename.endswith(".docx"):
-                text = convert_docx_to_text(filepath)
-            elif file.filename.endswith(".pdf"):
-                text = read_pdf(filepath)
-            elif file.filename.endswith(".txt") or file.filename.endswith(".rtf"):
-                with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-                    text = f.read()
-            elif file.filename.endswith(".doc"):
-                text = "doc文件暂不支持"
+            text = await asyncio.to_thread(
+                extract_uploaded_text, filepath, file.filename
+            )
+        except _DocxLimitError as e:
+            # 2026-12-18：展开体积或嵌套深度超限属于上传内容问题，返回受控 4xx 而不是 500
+            remove_upload_temp_file(filepath)
+            return JSONResponse({"error": str(e)}, status_code=e.status_code)
         except Exception as e:
+            remove_upload_temp_file(filepath)
             return JSONResponse(
                 {"error": f"Error reading file: {str(e)}"}, status_code=500
             )
 
         # 删除临时文件
-        safe_remove_file(filepath)
+        remove_upload_temp_file(filepath)
 
         return JSONResponse({"text": text})
 
