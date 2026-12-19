@@ -1,3 +1,10 @@
+## [1.38.1](https://github.com/14790897/handwriting-web/compare/v1.38.0...v1.38.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* extract Word table text from text boxes and hidden containers ([#119](https://github.com/14790897/handwriting-web/issues/119)) ([fdb31c0](https://github.com/14790897/handwriting-web/commit/fdb31c0741a397437c0e874c413c3d74dd4213e5))
+
 # [1.38.0](https://github.com/14790897/handwriting-web/compare/v1.37.0...v1.38.0) (2026-11-30)
 
 
