@@ -15,11 +15,9 @@ from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls, qn
 
 import app
+import docx_extract
 from app import convert_docx_to_text, read_docx
-from docx_extract import _DocxReadBudget, _html_chunk_lines
-from docx_extract import altchunk as docx_altchunk
-from docx_extract import constants as docx_constants
-from docx_extract import package as docx_package
+from docx_extract import _DocxPackage, _DocxReadBudget, _html_chunk_lines
 
 
 _DRAWING_NS = (
@@ -1574,14 +1572,14 @@ class DocxExtractTest(unittest.TestCase):
         html = (
             "<table><tr><td>X</td><td>" + "Y" * 1000 + "</td></tr></table>"
         ).encode("utf-8")
-        with patch.object(docx_constants, "_DOCX_MAX_HTML_WORK", 1500):
+        with patch.object(docx_extract, "_DOCX_MAX_HTML_WORK", 1500):
             with self.assertRaises(app._DocxLimitError):
                 _html_chunk_lines(html)
-        with patch.object(docx_constants, "_DOCX_MAX_HTML_NODES", 10):
+        with patch.object(docx_extract, "_DOCX_MAX_HTML_NODES", 10):
             with self.assertRaises(app._DocxLimitError):
                 _html_chunk_lines(b"<p>" + b"<span>x</span>" * 10 + b"</p>")
 
-        with patch.object(docx_constants, "_DOCX_MAX_HTML_WORK", 5000):
+        with patch.object(docx_extract, "_DOCX_MAX_HTML_WORK", 5000):
             budget = _DocxReadBudget()
             _html_chunk_lines(b"<p>" + b"x" * 100 + b"</p>", budget=budget)
             self.assertGreater(budget.html_work, 0)
@@ -1610,7 +1608,7 @@ class DocxExtractTest(unittest.TestCase):
             _AFCHUNK_REL_TYPE,
         )
 
-        with patch.object(docx_constants, "_DOCX_MAX_PART_BYTES", 100000), patch.object(
+        with patch.object(docx_extract, "_DOCX_MAX_PART_BYTES", 100000), patch.object(
             app, "_pandoc_available", True
         ), patch.object(
             app.pypandoc,
@@ -1650,7 +1648,7 @@ class DocxExtractTest(unittest.TestCase):
             _AFCHUNK_REL_TYPE,
         )
 
-        with patch.object(docx_constants, "_DOCX_MAX_TOTAL_BYTES", 180000):
+        with patch.object(docx_extract, "_DOCX_MAX_TOTAL_BYTES", 180000):
             with self.assertRaises(app._DocxLimitError) as ctx:
                 read_docx(out)
         self.assertEqual(ctx.exception.status_code, 413)
@@ -1689,7 +1687,7 @@ class DocxExtractTest(unittest.TestCase):
                 "word/embedded.docx",
             )
         )
-        with patch.object(docx_constants, "_DOCX_MAX_TOTAL_BYTES", host_total + 10):
+        with patch.object(docx_extract, "_DOCX_MAX_TOTAL_BYTES", host_total + 10):
             with self.assertRaises(app._DocxLimitError) as ctx:
                 read_docx(host_path)
         self.assertEqual(ctx.exception.status_code, 413)
@@ -1733,7 +1731,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         self.assertEqual(read_docx(host_path), "外层\n中层\n内层")
-        with patch.object(docx_constants, "_DOCX_MAX_NESTING_DEPTH", 1), patch.object(
+        with patch.object(docx_extract, "_DOCX_MAX_NESTING_DEPTH", 1), patch.object(
             app, "_pandoc_available", True
         ), patch.object(
             app.pypandoc,
@@ -1806,7 +1804,7 @@ class DocxExtractTest(unittest.TestCase):
                 _AFCHUNK_REL_TYPE,
             )
             with patch.object(
-                docx_altchunk, "_html_chunk_lines", wraps=_html_chunk_lines
+                docx_extract, "_html_chunk_lines", wraps=_html_chunk_lines
             ) as render_html:
                 self.assertEqual(read_docx(out), expected)
             self.assertEqual(render_html.call_count, 1)
@@ -1867,7 +1865,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(
-            docx_altchunk, "_html_chunk_lines", wraps=_html_chunk_lines
+            docx_extract, "_html_chunk_lines", wraps=_html_chunk_lines
         ) as render_html:
             self.assertEqual(
                 read_docx(out),
@@ -1908,7 +1906,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(
-            docx_altchunk,
+            docx_extract,
             "_html_chunk_lines",
             side_effect=app._DocxLimitError("DOCX content is too large to process"),
         ):
@@ -2019,7 +2017,7 @@ class DocxExtractTest(unittest.TestCase):
         self.assertNotEqual(index, -1)
         Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
 
-        with docx_package._DocxPackage(stored) as package:
+        with _DocxPackage(stored) as package:
             package._read_rels(package.main_part)
             before = package.budget.used
             notes = package.load_notes()
@@ -2065,7 +2063,7 @@ class DocxExtractTest(unittest.TestCase):
         self.assertNotEqual(index, -1)
         Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
 
-        with docx_package._DocxPackage(stored) as package:
+        with _DocxPackage(stored) as package:
             package._read_rels(package.main_part)
             before = package.budget.used
             self.assertIsNone(package._resolve_chunk(package.main_part, "rIdAlt"))
@@ -2115,7 +2113,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(app, "_pandoc_available", True), patch.object(
-            docx_constants, "_DOCX_MAX_PART_BYTES", 4096
+            docx_extract, "_DOCX_MAX_PART_BYTES", 4096
         ), patch.object(
             app.pypandoc, "convert_file", return_value="pandoc 结果"
         ) as convert:
@@ -2160,7 +2158,7 @@ class DocxExtractTest(unittest.TestCase):
             _ENDNOTES_REL_TYPE,
         )
 
-        with patch.object(docx_constants, "_DOCX_MAX_PART_BYTES", 4096):
+        with patch.object(docx_extract, "_DOCX_MAX_PART_BYTES", 4096):
             self.assertEqual(read_docx(out), "前\n表\n带注\n[1] 脚注内容")
 
     def test_referenced_huge_note_part_limit_propagates(self):
@@ -2187,7 +2185,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(app, "_pandoc_available", True), patch.object(
-            docx_constants, "_DOCX_MAX_PART_BYTES", 4096
+            docx_extract, "_DOCX_MAX_PART_BYTES", 4096
         ), patch.object(app.pypandoc, "convert_file") as convert:
             with self.assertRaises(app._DocxLimitError):
                 convert_docx_to_text(out)
@@ -2248,14 +2246,14 @@ class DocxExtractTest(unittest.TestCase):
             "rIdAlt",
             _AFCHUNK_REL_TYPE,
         )
-        original_read_part = docx_package._DocxPackage.read_part
+        original_read_part = _DocxPackage.read_part
 
         def fail_bzip2(package, part_path):
             if part_path.endswith("chunk.html"):
                 raise OSError("Invalid data stream")
             return original_read_part(package, part_path)
 
-        with patch.object(docx_package._DocxPackage, "read_part", fail_bzip2):
+        with patch.object(_DocxPackage, "read_part", fail_bzip2):
             self.assertEqual(read_docx(out), "Preview")
 
         def fail_limit(package, part_path):
@@ -2263,7 +2261,7 @@ class DocxExtractTest(unittest.TestCase):
                 raise app._DocxLimitError("DOCX content is too large to process")
             return original_read_part(package, part_path)
 
-        with patch.object(docx_package._DocxPackage, "read_part", fail_limit):
+        with patch.object(_DocxPackage, "read_part", fail_limit):
             with self.assertRaises(app._DocxLimitError):
                 read_docx(out)
 
@@ -2348,7 +2346,7 @@ class DocxExtractTest(unittest.TestCase):
             }
         )
         with patch.object(app, "_pandoc_available", False), patch.object(
-            docx_constants, "_DOCX_MAX_PART_BYTES", 10
+            docx_extract, "_DOCX_MAX_PART_BYTES", 10
         ):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
@@ -2420,7 +2418,7 @@ class DocxExtractTest(unittest.TestCase):
             }
         )
         with patch.object(app, "_pandoc_available", False), patch.object(
-            docx_constants, "_DOCX_MAX_PART_BYTES", 10
+            docx_extract, "_DOCX_MAX_PART_BYTES", 10
         ), patch.object(app, "safe_remove_file", return_value=False):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
