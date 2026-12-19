@@ -16,6 +16,10 @@ from docx.oxml.ns import nsdecls, qn
 
 import app
 from app import convert_docx_to_text, read_docx
+from docx_extract import _DocxReadBudget, _html_chunk_lines
+from docx_extract import altchunk as docx_altchunk
+from docx_extract import constants as docx_constants
+from docx_extract import package as docx_package
 
 
 _DRAWING_NS = (
@@ -1065,14 +1069,14 @@ class DocxExtractTest(unittest.TestCase):
             "<td>D</td></tr></table>"
         ).encode("utf-8")
 
-        self.assertEqual(app._html_chunk_lines(html), ["A D", "B", "C"])
+        self.assertEqual(_html_chunk_lines(html), ["A D", "B", "C"])
 
     def test_html_table_with_omitted_closing_tags_is_flushed(self):
         self.assertEqual(
-            app._html_chunk_lines(b"<table><tr><td>A<td>B</table>"), ["A B"]
+            _html_chunk_lines(b"<table><tr><td>A<td>B</table>"), ["A B"]
         )
         self.assertEqual(
-            app._html_chunk_lines(b"<table><tr><td>A<tr><td>B</table>"),
+            _html_chunk_lines(b"<table><tr><td>A<tr><td>B</table>"),
             ["A", "B"],
         )
 
@@ -1503,7 +1507,7 @@ class DocxExtractTest(unittest.TestCase):
         ).encode("utf-8")
 
         self.assertEqual(
-            app._html_chunk_lines(html), ["表标题", "甲 乙", "一 二"]
+            _html_chunk_lines(html), ["表标题", "甲 乙", "一 二"]
         )
 
     def test_altchunk_content_type_charset_parameter_is_used(self):
@@ -1545,22 +1549,22 @@ class DocxExtractTest(unittest.TestCase):
         spans = (
             "<div>" + "<span>" * 200 + "深层文字" + "</span>" * 200 + "</div>"
         ).encode("utf-8")
-        self.assertEqual(app._html_chunk_lines(spans), ["深层文字"])
+        self.assertEqual(_html_chunk_lines(spans), ["深层文字"])
 
         depth = 100
         nested_table = (
             "<table><tr><td>" * depth + "深层表格" + "</td></tr></table>" * depth
         ).encode("utf-8")
-        self.assertEqual(app._html_chunk_lines(nested_table), ["深层表格"])
+        self.assertEqual(_html_chunk_lines(nested_table), ["深层表格"])
 
     def test_html_nesting_depth_limit_is_enforced(self):
         with self.assertRaises(app._DocxLimitError) as ctx:
-            app._html_chunk_lines(
+            _html_chunk_lines(
                 ("<span>" * 2000 + "x" + "</span>" * 2000).encode("utf-8")
             )
         self.assertEqual(ctx.exception.status_code, 400)
         with self.assertRaises(app._DocxLimitError):
-            app._html_chunk_lines(
+            _html_chunk_lines(
                 (
                     "<table><tr><td>" * 200 + "x" + "</td></tr></table>" * 200
                 ).encode("utf-8")
@@ -1570,19 +1574,19 @@ class DocxExtractTest(unittest.TestCase):
         html = (
             "<table><tr><td>X</td><td>" + "Y" * 1000 + "</td></tr></table>"
         ).encode("utf-8")
-        with patch.object(app, "_DOCX_MAX_HTML_WORK", 1500):
+        with patch.object(docx_constants, "_DOCX_MAX_HTML_WORK", 1500):
             with self.assertRaises(app._DocxLimitError):
-                app._html_chunk_lines(html)
-        with patch.object(app, "_DOCX_MAX_HTML_NODES", 10):
+                _html_chunk_lines(html)
+        with patch.object(docx_constants, "_DOCX_MAX_HTML_NODES", 10):
             with self.assertRaises(app._DocxLimitError):
-                app._html_chunk_lines(b"<p>" + b"<span>x</span>" * 10 + b"</p>")
+                _html_chunk_lines(b"<p>" + b"<span>x</span>" * 10 + b"</p>")
 
-        with patch.object(app, "_DOCX_MAX_HTML_WORK", 5000):
-            budget = app._DocxReadBudget()
-            app._html_chunk_lines(b"<p>" + b"x" * 100 + b"</p>", budget=budget)
+        with patch.object(docx_constants, "_DOCX_MAX_HTML_WORK", 5000):
+            budget = _DocxReadBudget()
+            _html_chunk_lines(b"<p>" + b"x" * 100 + b"</p>", budget=budget)
             self.assertGreater(budget.html_work, 0)
             with self.assertRaises(app._DocxLimitError):
-                app._html_chunk_lines(
+                _html_chunk_lines(
                     b"<p>" + b"x" * 5000 + b"</p>", budget=budget
                 )
 
@@ -1606,7 +1610,7 @@ class DocxExtractTest(unittest.TestCase):
             _AFCHUNK_REL_TYPE,
         )
 
-        with patch.object(app, "_DOCX_MAX_PART_BYTES", 100000), patch.object(
+        with patch.object(docx_constants, "_DOCX_MAX_PART_BYTES", 100000), patch.object(
             app, "_pandoc_available", True
         ), patch.object(
             app.pypandoc,
@@ -1646,7 +1650,7 @@ class DocxExtractTest(unittest.TestCase):
             _AFCHUNK_REL_TYPE,
         )
 
-        with patch.object(app, "_DOCX_MAX_TOTAL_BYTES", 180000):
+        with patch.object(docx_constants, "_DOCX_MAX_TOTAL_BYTES", 180000):
             with self.assertRaises(app._DocxLimitError) as ctx:
                 read_docx(out)
         self.assertEqual(ctx.exception.status_code, 413)
@@ -1685,7 +1689,7 @@ class DocxExtractTest(unittest.TestCase):
                 "word/embedded.docx",
             )
         )
-        with patch.object(app, "_DOCX_MAX_TOTAL_BYTES", host_total + 10):
+        with patch.object(docx_constants, "_DOCX_MAX_TOTAL_BYTES", host_total + 10):
             with self.assertRaises(app._DocxLimitError) as ctx:
                 read_docx(host_path)
         self.assertEqual(ctx.exception.status_code, 413)
@@ -1729,7 +1733,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         self.assertEqual(read_docx(host_path), "外层\n中层\n内层")
-        with patch.object(app, "_DOCX_MAX_NESTING_DEPTH", 1), patch.object(
+        with patch.object(docx_constants, "_DOCX_MAX_NESTING_DEPTH", 1), patch.object(
             app, "_pandoc_available", True
         ), patch.object(
             app.pypandoc,
@@ -1802,7 +1806,7 @@ class DocxExtractTest(unittest.TestCase):
                 _AFCHUNK_REL_TYPE,
             )
             with patch.object(
-                app, "_html_chunk_lines", wraps=app._html_chunk_lines
+                docx_altchunk, "_html_chunk_lines", wraps=_html_chunk_lines
             ) as render_html:
                 self.assertEqual(read_docx(out), expected)
             self.assertEqual(render_html.call_count, 1)
@@ -1863,7 +1867,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(
-            app, "_html_chunk_lines", wraps=app._html_chunk_lines
+            docx_altchunk, "_html_chunk_lines", wraps=_html_chunk_lines
         ) as render_html:
             self.assertEqual(
                 read_docx(out),
@@ -1904,7 +1908,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(
-            app,
+            docx_altchunk,
             "_html_chunk_lines",
             side_effect=app._DocxLimitError("DOCX content is too large to process"),
         ):
@@ -2015,7 +2019,7 @@ class DocxExtractTest(unittest.TestCase):
         self.assertNotEqual(index, -1)
         Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
 
-        with app._DocxPackage(stored) as package:
+        with docx_package._DocxPackage(stored) as package:
             package._read_rels(package.main_part)
             before = package.budget.used
             notes = package.load_notes()
@@ -2061,7 +2065,7 @@ class DocxExtractTest(unittest.TestCase):
         self.assertNotEqual(index, -1)
         Path(stored).write_bytes(raw[:index] + b"X" + raw[index + 1:])
 
-        with app._DocxPackage(stored) as package:
+        with docx_package._DocxPackage(stored) as package:
             package._read_rels(package.main_part)
             before = package.budget.used
             self.assertIsNone(package._resolve_chunk(package.main_part, "rIdAlt"))
@@ -2111,7 +2115,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(app, "_pandoc_available", True), patch.object(
-            app, "_DOCX_MAX_PART_BYTES", 4096
+            docx_constants, "_DOCX_MAX_PART_BYTES", 4096
         ), patch.object(
             app.pypandoc, "convert_file", return_value="pandoc 结果"
         ) as convert:
@@ -2156,7 +2160,7 @@ class DocxExtractTest(unittest.TestCase):
             _ENDNOTES_REL_TYPE,
         )
 
-        with patch.object(app, "_DOCX_MAX_PART_BYTES", 4096):
+        with patch.object(docx_constants, "_DOCX_MAX_PART_BYTES", 4096):
             self.assertEqual(read_docx(out), "前\n表\n带注\n[1] 脚注内容")
 
     def test_referenced_huge_note_part_limit_propagates(self):
@@ -2183,7 +2187,7 @@ class DocxExtractTest(unittest.TestCase):
         )
 
         with patch.object(app, "_pandoc_available", True), patch.object(
-            app, "_DOCX_MAX_PART_BYTES", 4096
+            docx_constants, "_DOCX_MAX_PART_BYTES", 4096
         ), patch.object(app.pypandoc, "convert_file") as convert:
             with self.assertRaises(app._DocxLimitError):
                 convert_docx_to_text(out)
@@ -2244,14 +2248,14 @@ class DocxExtractTest(unittest.TestCase):
             "rIdAlt",
             _AFCHUNK_REL_TYPE,
         )
-        original_read_part = app._DocxPackage.read_part
+        original_read_part = docx_package._DocxPackage.read_part
 
         def fail_bzip2(package, part_path):
             if part_path.endswith("chunk.html"):
                 raise OSError("Invalid data stream")
             return original_read_part(package, part_path)
 
-        with patch.object(app._DocxPackage, "read_part", fail_bzip2):
+        with patch.object(docx_package._DocxPackage, "read_part", fail_bzip2):
             self.assertEqual(read_docx(out), "Preview")
 
         def fail_limit(package, part_path):
@@ -2259,47 +2263,47 @@ class DocxExtractTest(unittest.TestCase):
                 raise app._DocxLimitError("DOCX content is too large to process")
             return original_read_part(package, part_path)
 
-        with patch.object(app._DocxPackage, "read_part", fail_limit):
+        with patch.object(docx_package._DocxPackage, "read_part", fail_limit):
             with self.assertRaises(app._DocxLimitError):
                 read_docx(out)
 
     def test_inline_wrapper_br_preserves_paragraph_breaks(self):
         self.assertEqual(
-            app._html_chunk_lines(b"<p>A<span><br></span>B</p>"), ["A", "B"]
+            _html_chunk_lines(b"<p>A<span><br></span>B</p>"), ["A", "B"]
         )
         self.assertEqual(
-            app._html_chunk_lines(b"<p>A<span><em><br></em></span>B</p>"),
+            _html_chunk_lines(b"<p>A<span><em><br></em></span>B</p>"),
             ["A", "B"],
         )
         self.assertEqual(
-            app._html_chunk_lines(b"<p>A<span>B<br>C</span>D</p>"), ["AB", "CD"]
+            _html_chunk_lines(b"<p>A<span>B<br>C</span>D</p>"), ["AB", "CD"]
         )
         self.assertEqual(
-            app._html_chunk_lines(b"<p>A<span><em>B<br>C</em>D</span>E</p>"),
+            _html_chunk_lines(b"<p>A<span><em>B<br>C</em>D</span>E</p>"),
             ["AB", "CDE"],
         )
         self.assertEqual(
-            app._html_chunk_lines(
+            _html_chunk_lines(
                 b"<table><tr><td>A<span><br></span>B</td></tr></table>"
             ),
             ["A B"],
         )
         self.assertEqual(
-            app._html_chunk_lines(
+            _html_chunk_lines(
                 b"<table><tr><td>A<span>B<br>C</span>D</td></tr></table>"
             ),
             ["AB CD"],
         )
         self.assertEqual(
-            app._html_chunk_lines(b"<div>A<a>X<br><div>Z</div>Y</a>B</div>"),
+            _html_chunk_lines(b"<div>A<a>X<br><div>Z</div>Y</a>B</div>"),
             ["AX", "Z", "YB"],
         )
 
     def test_unmatched_end_tags_are_bounded(self):
         start = time.monotonic()
         html = (b"<span>" * 200) + b"ok" + (b"</b>" * 8000)
-        self.assertEqual(app._html_chunk_lines(html), ["ok"])
-        self.assertEqual(app._html_chunk_lines(b"<td>" * 200), [])
+        self.assertEqual(_html_chunk_lines(html), ["ok"])
+        self.assertEqual(_html_chunk_lines(b"<td>" * 200), [])
         self.assertLess(time.monotonic() - start, 2.0)
 
     def test_html_wide_row_with_multiline_cell_aligns_in_column_order(self):
@@ -2311,7 +2315,7 @@ class DocxExtractTest(unittest.TestCase):
         ).encode("utf-8")
 
         self.assertEqual(
-            app._html_chunk_lines(html),
+            _html_chunk_lines(html),
             [" ".join(["x"] * cell_count + ["L1"]), "L2", "L3"],
         )
 
@@ -2344,7 +2348,7 @@ class DocxExtractTest(unittest.TestCase):
             }
         )
         with patch.object(app, "_pandoc_available", False), patch.object(
-            app, "_DOCX_MAX_PART_BYTES", 10
+            docx_constants, "_DOCX_MAX_PART_BYTES", 10
         ):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
@@ -2416,7 +2420,7 @@ class DocxExtractTest(unittest.TestCase):
             }
         )
         with patch.object(app, "_pandoc_available", False), patch.object(
-            app, "_DOCX_MAX_PART_BYTES", 10
+            docx_constants, "_DOCX_MAX_PART_BYTES", 10
         ), patch.object(app, "safe_remove_file", return_value=False):
             response = asyncio.run(app.textfileprocess.__wrapped__(request, upload))
         self.assertEqual(response.status_code, 413)
