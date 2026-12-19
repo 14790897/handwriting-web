@@ -4,8 +4,7 @@ python-multipart
 slowapi
 handrightbeta==8.7.1
 Pillow==13.0.0
-# OpenCV 5 changed HoughLinesP to return (N, 4) instead of (N, 1, 4);
-# identify.py indexes x[0][1] and raises IndexError on that shape.
+# OpenCV 4 returns (N, 1, 4) while OpenCV 5 returns (N, 4); identify.py normalizes both.
 opencv-python<6
 numpy
 scikit-learn

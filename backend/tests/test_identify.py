@@ -4,9 +4,10 @@ import os
 import tempfile
 import unittest
 
+import numpy as np
 from PIL import Image, ImageDraw
 
-from identify import ImageIdentificationError, identify_distance
+from identify import ImageIdentificationError, _normalize_hough_lines, identify_distance
 
 # 与 e2e/fixtures/sample-page.png 同一套几何参数：那张图由下面这段逻辑生成，
 # 改动这里时要同步重新生成，否则前后端两个用例盯的就不是同一份数据了。
@@ -41,6 +42,21 @@ def identify(path):
     # 函数里有一大堆调试 print（含中文），测试期间静音，免得淹掉断言失败信息
     with contextlib.redirect_stdout(io.StringIO()):
         return identify_distance(path)
+
+
+class HoughLinesNormalizeTest(unittest.TestCase):
+    def test_accepts_both_opencv_4_and_5_shapes(self):
+        rows = [[[1, 2, 3, 4]], [[5, 6, 7, 8]]]
+        expected = [[1, 2, 3, 4], [5, 6, 7, 8]]
+
+        self.assertEqual(
+            _normalize_hough_lines(np.array(rows, dtype=np.int32)).tolist(),
+            expected,
+        )
+        self.assertEqual(
+            _normalize_hough_lines(np.array(expected, dtype=np.int32)).tolist(),
+            expected,
+        )
 
 
 class IdentifyDistanceTest(unittest.TestCase):
