@@ -9,7 +9,7 @@ Pillow==10.4.0
 opencv-python<6
 numpy
 scikit-learn
-PyMuPDF==2.1
+PyMuPDF==2.3
 PyPDF2==3.0.1
 pypandoc==1.17
 python-docx==1.2.0
