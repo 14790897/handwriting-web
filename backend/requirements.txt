@@ -4,7 +4,7 @@ python-multipart
 slowapi
 handrightbeta==8.7.1
 # handrightbeta 8.7.1 声明 pillow<11；13.x 装不上，保留 10.x 最新补丁版
-Pillow==10.4.0
+Pillow==13.0.0
 # OpenCV 4 returns (N, 1, 4) while OpenCV 5 returns (N, 4); identify.py normalizes both.
 opencv-python<6
 numpy
